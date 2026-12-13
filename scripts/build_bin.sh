@@ -26,24 +26,27 @@ fi
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "${ROOT}"
 
-OBJ_DIR="out/obj"
-BIN_DIR="out/${PFX}_bin"
+CC_BIN="${CC:-gcc}"
+OBJ_DIR="${CC_OBJ_DIR:-out/obj}"
+BIN_DIR="${CC_BIN_DIR:-out/${PFX}_bin}"
 BIN_NAME="ccmake"
 case "${PFX}" in
     windows_*) BIN_NAME="ccmake.exe" ;;
 esac
 
 case "${PFX}" in
-    *amd64*) CC_BUILD_CFLAGS="${CC_BUILD_CFLAGS} -DCC_ARCH_AMD64" ;;
-    *arm64*) CC_BUILD_CFLAGS="${CC_BUILD_CFLAGS} -DCC_ARCH_ARM64" ;;
-    *x86*)   CC_BUILD_CFLAGS="${CC_BUILD_CFLAGS} -DCC_ARCH_X86" ;;
-    *arm*)   CC_BUILD_CFLAGS="${CC_BUILD_CFLAGS} -DCC_ARCH_ARM" ;;
+    *amd64*|*x86_64*) CC_BUILD_CFLAGS="${CC_BUILD_CFLAGS} -DCC_ARCH_AMD64" ;;
+    *arm64*)          CC_BUILD_CFLAGS="${CC_BUILD_CFLAGS} -DCC_ARCH_ARM64" ;;
+    *arm32*|*arm*)    CC_BUILD_CFLAGS="${CC_BUILD_CFLAGS} -DCC_ARCH_ARM" ;;
+    *x86*)            CC_BUILD_CFLAGS="${CC_BUILD_CFLAGS} -DCC_ARCH_X86" ;;
 esac
 
 # 平台相关的额外链接参数
 case "${PFX}" in
-    windows_*) EXTRA_LIBS="-lws2_32 -liphlpapi" ;;
-    *)         EXTRA_LIBS="-pthread" ;;
+    windows_*)        EXTRA_LIBS="-lws2_32 -liphlpapi" ;;
+    android_*_termux) EXTRA_LIBS="-Wl,-z,max-page-size=16384 -ldl -lm" ;;
+    android_*)        EXTRA_LIBS="-Wl,-z,max-page-size=16384 -ldl -lm -llog" ;;
+    *)                EXTRA_LIBS="-pthread" ;;
 esac
 
 mkdir -p "${OBJ_DIR}"
@@ -68,7 +71,7 @@ while IFS= read -r src; do
     name="${name//\//_}"         # 路径前缀：/ -> _
     obj="${OBJ_DIR}/${name}"
     echo "编译 ${src} -> ${obj}"
-    if ! gcc -c "${src}" -o "${obj}" -Iinclude -Isrc ${DEP_INC} ${CC_BUILD_CFLAGS}; then
+    if ! "${CC_BIN}" -c "${src}" -o "${obj}" -Iinclude -Isrc ${DEP_INC} ${CC_BUILD_CFLAGS}; then
         echo "[错误] 编译失败：${src}"
         exit 1
     fi
@@ -83,7 +86,7 @@ fi
 
 # 链接
 echo "链接 ${BIN_DIR}/${BIN_NAME}"
-if ! gcc ${OBJ_LIST} -o "${BIN_DIR}/${BIN_NAME}" ${CC_BUILD_CFLAGS} ${DEP_LIB} ${EXTRA_LIBS}; then
+if ! "${CC_BIN}" ${OBJ_LIST} -o "${BIN_DIR}/${BIN_NAME}" ${CC_BUILD_CFLAGS} ${DEP_LIB} ${EXTRA_LIBS}; then
     echo "[错误] 链接失败：${BIN_DIR}/${BIN_NAME}"
     exit 1
 fi

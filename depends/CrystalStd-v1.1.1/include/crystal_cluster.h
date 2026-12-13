@@ -16,8 +16,15 @@
  */
 
 #define _XOPEN_SOURCE 600  // 在严格模式下，通常应放在所有 #include 之前
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
 
 #include <stdint.h>
+
+#define CC_STD_V_MAJOR 1
+#define CC_STD_V_MINOR 1
+#define CC_STD_V_BUILD 1
 
 /**
  * 调试/发布宏切换
@@ -55,6 +62,9 @@ typedef intptr_t CCINTPTR;
 
 #ifdef __ANDROID__
 #  define CC_ANDROID
+#  ifndef CC_TERMUX
+#    define CC_ANDROID_NDK
+#  endif
 #elif defined _WIN32
 #  define CC_WINDOWS
 #elif defined __linux__

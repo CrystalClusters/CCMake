@@ -25,10 +25,25 @@ fi
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "${ROOT}"
 
-BIN_DIR="out/${PFX}_bin"
+CC_BIN="${CC:-gcc}"
+BIN_DIR="${CC_BIN_DIR:-out/${PFX}_bin}"
 BIN_NAME="ccmake_test"
 case "${PFX}" in
     windows_*) BIN_NAME="ccmake_test.exe" ;;
+esac
+
+case "${PFX}" in
+    *amd64*|*x86_64*) CC_BUILD_CFLAGS="${CC_BUILD_CFLAGS} -DCC_ARCH_AMD64" ;;
+    *arm64*)          CC_BUILD_CFLAGS="${CC_BUILD_CFLAGS} -DCC_ARCH_ARM64" ;;
+    *arm32*|*arm*)    CC_BUILD_CFLAGS="${CC_BUILD_CFLAGS} -DCC_ARCH_ARM" ;;
+    *x86*)            CC_BUILD_CFLAGS="${CC_BUILD_CFLAGS} -DCC_ARCH_X86" ;;
+esac
+
+case "${PFX}" in
+    windows_*)        EXTRA_LIBS="-lws2_32 -liphlpapi" ;;
+    android_*_termux) EXTRA_LIBS="-Wl,-z,max-page-size=16384 -ldl -lm" ;;
+    android_*)        EXTRA_LIBS="-Wl,-z,max-page-size=16384 -ldl -lm -llog" ;;
+    *)                EXTRA_LIBS="-pthread" ;;
 esac
 
 mkdir -p "${BIN_DIR}"
@@ -56,8 +71,8 @@ fi
 
 echo "编译测试程序..."
 # shellcheck disable=SC2086
-if ! gcc ${SRCS} ${APP_SRCS} -o "${BIN_DIR}/${BIN_NAME}" \
-        -Itests -Iinclude -Isrc ${DEP_INC} ${CC_BUILD_CFLAGS} ${DEP_LIB} -pthread; then
+if ! "${CC_BIN}" ${SRCS} ${APP_SRCS} -o "${BIN_DIR}/${BIN_NAME}" \
+        -Itests -Iinclude -Isrc ${DEP_INC} ${CC_BUILD_CFLAGS} ${DEP_LIB} ${EXTRA_LIBS}; then
     echo "[错误] 编译测试程序失败。"
     exit 1
 fi

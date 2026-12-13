@@ -43,6 +43,36 @@ out/
     └── ccmake_test(.exe) 测试程序（build.bat / build.sh 生成）
 ```
 
+### Linux 一站式全平台交叉编译与发行构建
+
+在配齐便携 `toolchain/`（包含 `x86-64-glibc-stable`、`mingw-gcc-cross`、`android-ndk-llvm`，支持目录软链接复用，无需配置系统环境变量）的 Linux `x86_64` 宿主机上，可一键交叉编译所有受支持宿主平台（Linux、Windows 与 Android Termux）的 `ccmake` 并生成纯净发行包：
+
+```bash
+# 一键生成多平台发行包
+bash release.sh
+
+# 发行前额外执行各平台测试程序交叉链接校验
+bash release.sh --verify-link
+```
+
+**发行产物结构（位于 `release/CCMake-v<版本>/`）：**
+
+```text
+release/CCMake-v0.0.1/
+├── linux_amd64_bin/
+│   └── ccmake
+├── windows_amd64_bin/
+│   └── ccmake.exe
+├── android_arm64_termux_bin/
+│   └── ccmake
+├── docs/
+│   ├── MC语法参考.md
+│   ├── MK语法参考.md
+│   ├── 应用场景教学.md
+│   └── 用户手册.md
+└── LICENSE
+```
+
 ## 测试
 
 测试是一个独立的 C 程序（参考 CrystalStd 测试结构）：直接链接 `src/` 下除 `main.c` 外的源码，覆盖命令行、MC、VARS、MK 词法/语法/表达式/语句/Value/Builtin/Semantic/Runtime/Program、Process 与 Executor。`build.bat` / `build.sh` 会同时生成 `ccmake` 与 `ccmake_test`。
