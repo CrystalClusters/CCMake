@@ -16,7 +16,7 @@
  */
 
 #define _XOPEN_SOURCE 600  // 在严格模式下，通常应放在所有 #include 之前
-#ifndef _FILE_OFFSET_BITS
+#if !defined(_WIN32) && !defined(_FILE_OFFSET_BITS)
 #define _FILE_OFFSET_BITS 64
 #endif
 

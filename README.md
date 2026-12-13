@@ -45,7 +45,17 @@ out/
 
 ### Linux 一站式全平台交叉编译与发行构建
 
-在配齐便携 `toolchain/`（包含 `x86-64-glibc-stable`、`mingw-gcc-cross`、`android-ndk-llvm`，支持目录软链接复用，无需配置系统环境变量）的 Linux `x86_64` 宿主机上，可一键交叉编译所有受支持宿主平台（Linux、Windows 与 Android Termux）的 `ccmake` 并生成纯净发行包：
+> **可选依赖提示**：本机日常原生开发与测试（`bash build.sh`、`.\build.bat`）**不强制依赖** `toolchain/`，仅需本机已配置常规 `gcc` 即可完成构建。只有在 Linux `x86_64` 宿主机上需要执行多平台交叉编译与发行打包（`release.sh`）时，才需要配置便携 `toolchain/`。
+
+**交叉编译工具链（可选）下载地址：**
+
+[百度网盘](https://pan.baidu.com/s/5WPi94jXf8ajy7JjkgtJmQQ)
+
+**使用说明：**
+
+从网盘中下载对应宿主机平台（Linux `x86_64`）的压缩包（`.zip`），放到项目根目录并就地解压即可（确保生成 `toolchain/` 目录，内含 `x86-64-glibc-stable`、`mingw-gcc-cross`、`android-ndk-llvm`；若同级其他仓库已有 `toolchain/`，亦可直接软链接复用，无需配置系统环境变量）。
+
+在配齐便携 `toolchain/` 的 Linux `x86_64` 宿主机上，可一键交叉编译所有受支持宿主平台（Linux、Windows 与 Android Termux）的 `ccmake` 并生成纯净发行包：
 
 ```bash
 # 一键生成多平台发行包
