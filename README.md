@@ -68,7 +68,7 @@ bash release.sh --verify-link
 **发行产物结构（位于 `release/CCMake-v<版本>/`）：**
 
 ```text
-release/CCMake-v0.0.1/
+release/CCMake-v2.0.1/
 ├── linux_amd64_bin/
 │   └── ccmake
 ├── windows_amd64_bin/

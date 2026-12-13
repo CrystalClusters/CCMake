@@ -18,7 +18,7 @@
 
 #include <string.h>
 
-#define CCMAKE_VER_MAJOR (CCUINT32)0
+#define CCMAKE_VER_MAJOR (CCUINT32)2
 #define CCMAKE_VER_MINOR (CCUINT32)0
 #define CCMAKE_VER_BUILD (CCUINT32)1
 

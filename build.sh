@@ -16,7 +16,7 @@ case "${1:-}" in
         ;;
 esac
 
-# 依赖项列表：按名字在 depends/ 下匹配依赖目录，忽略版本号（CrystalStd 匹配 CrystalStd-v1.0.1）。
+# 依赖项列表：按名字在 depends/ 下匹配依赖目录，忽略版本号（CrystalStd 匹配 CrystalStd-v1.1.1）。
 # 新增依赖时直接追加，用空格分隔。
 DEPENDENCIES="CrystalStd"
 
