@@ -24,7 +24,7 @@
 
 #define CC_STD_V_MAJOR 1
 #define CC_STD_V_MINOR 1
-#define CC_STD_V_BUILD 1
+#define CC_STD_V_BUILD 2
 
 /**
  * 调试/发布宏切换
