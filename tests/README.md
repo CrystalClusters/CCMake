@@ -75,6 +75,8 @@ bash test.sh MKVALUE
 bash test.sh MKBUILTIN
 bash test.sh MKSEMANTIC
 bash test.sh MKRUNTIME
+bash test.sh MKPROC
+bash test.sh MKEXEC
 bash test.sh MKPROGRAM
 ```
 
@@ -84,8 +86,7 @@ bash test.sh MKPROGRAM
 
 - 帮助、版本与动作类参数的优先级；
 - 必填项、缺值、空值、非法值与位置参数；
-- `-j`：指定值、`0` 自动检测、非数字、溢出；
-- `-c/-f/-C/-o/-t` 字段写入、长格式、重复参数覆盖；
+- `-c/-f/-C/-o` 字段写入、长格式、重复参数覆盖；
 - `-D`：一个 `-D` 多个键值对、重复键以后者为准、值中含 `=`；
 - `--dump-config` 的动作请求字段；
 - MC 定位：单文件、链式/菱形/重复 include、循环、注释与字符串、非法指令、缺失目标、任意后缀、根错误、BOM/CRLF/NUL/UTF-16、`-C`、绝对路径、空格路径、Windows 大小写去重、路径规范化与资源清理；
@@ -97,12 +98,13 @@ bash test.sh MKPROGRAM
 - MK 表达式：字面量与列表、优先级/结合性、调用/索引/成员、配置引用、数值边界与 INT64_MIN、复杂表达式结构、一元与丢弃符、赋值语句化；
 - MK 语句：变量/赋值、if/else、while/for-in、return/break/continue、悬空 else、表达式语句、语句错误；
 - MK Parser 压力：语法/表达式/类型深度、各类预算、5000 层显式栈类型/一元/嵌套块/嵌套 if/括号/列表/调用、大量声明、失败后复用、确定性随机字节输入；
-- MK Value：类型、字符串所有权、列表深复制与文本化；
+- MK Value：类型、标量判定、字符串所有权、列表深复制与文本化；
 - MK Builtin：注册表、纯计算、host_info、动作构造、find_files、error 格式与参数错误；
 - MK Semantic：模块/函数/块作用域、类型、const、函数与内建调用、配置引用、控制流返回检查、5000 层显式语句/表达式栈；
 - MK Runtime：模块级变量、while、函数/递归、列表/字符串、配置、for/break/continue、索引/除零/error 运行时错误、`MKExecutionPolicy`（步数/递归/时间/find 深度）、5000 层显式语句/表达式/调用/尾递归、线性/分支递归程序栈、通用语句上下文 VM、5000 层非 return 深递归与循环内递归；
 - MK Program：根模块、跨模块函数、通配/别名导入、`@include`、循环导入、导入错误、Program 执行策略、环境变量策略、进程/捕获策略与非法环境变量回退；
-- MK Executor：mkdir/copy/move/remove 与 exec 动作。
+- MK Process：常规输出、输出上限、128 KB `stderr` 输出、双流合并排空、捕获超限后的持续丢弃式读取、退出码以及 Windows 环境变量合并覆盖；
+- MK Executor：mkdir/copy/move/remove 动作、exec 动作、失败输出保留，以及缺失程序、非零退出、捕获超限的诊断上下文。
 
 测试直接调用 `parse_cmd` / `mc_locate` / `mc_parse` / MK Program API，不经过 `main`；命令行用例不受 `.mc`/`.mk` 解析影响。
 

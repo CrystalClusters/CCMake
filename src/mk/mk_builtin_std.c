@@ -898,15 +898,15 @@ static CCBOOL execute_action(MKBuiltinCall *call, MKAction *action)
 
     MKExecutorResult result;
     CCBOOL ok = mk_executor_run_actions(executor, action, 1, &result);
+    if (result.output.len > 0)
+    {
+        color_print("%s", result.output.data);
+    }
     if (!ok || !result.success)
         ok = mk_builtin_error(
             call, "%s",
             result.message ? result.message : "动作执行失败"
         );
-    if (result.output.len > 0)
-    {
-        color_print("%s", result.output.data);
-    }
     mk_executor_result_clear(&result);
     mk_executor_destroy(executor);
     action_clear_strings(action);

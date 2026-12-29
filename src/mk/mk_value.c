@@ -68,6 +68,10 @@ CCBOOL mk_type_is_scalar(const MKType *type)
     case MK_VALUE_FLOAT:
     case MK_VALUE_BOOL:
     case MK_VALUE_STRING:
+        return CCTRUE;
+
+    case MK_VALUE_VOID:
+    case MK_VALUE_LIST:
     default:
         return CCFALSE;
     }

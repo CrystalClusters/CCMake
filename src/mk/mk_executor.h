@@ -10,7 +10,8 @@
 #include "mk_policy.h"
 #include "mk_value.h"
 
-/* Executor 返回的结构化结果；message 由 Executor 持有到下一次执行 */
+/* Executor 返回的结构化结果；message 指向静态文本或
+ * Executor 持有的缓冲区，有效期至下一次进程动作或 Executor 销毁 */
 typedef struct mk_executor_result {
     CCBOOL success;
     CCINT32 exit_code;

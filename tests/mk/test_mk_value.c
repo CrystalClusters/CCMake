@@ -203,4 +203,21 @@ void test_mk_value(void)
         );
     }
     CC_CASE_END();
+
+    CC_CASE("VAL-007", "标量类型判定");
+    {
+        MKType integer = mk_type_scalar(MK_VALUE_INT);
+        MKType floating = mk_type_scalar(MK_VALUE_FLOAT);
+        MKType boolean = mk_type_scalar(MK_VALUE_BOOL);
+        MKType string = mk_type_scalar(MK_VALUE_STRING);
+        MKType empty = mk_type_scalar(MK_VALUE_VOID);
+        MKType string_list = mk_type_list(MK_VALUE_STRING);
+        CC_CHECK(mk_type_is_scalar(&integer), "int 是标量");
+        CC_CHECK(mk_type_is_scalar(&floating), "float 是标量");
+        CC_CHECK(mk_type_is_scalar(&boolean), "bool 是标量");
+        CC_CHECK(mk_type_is_scalar(&string), "string 是标量");
+        CC_CHECK(!mk_type_is_scalar(&empty), "void 不是标量");
+        CC_CHECK(!mk_type_is_scalar(&string_list), "list 不是标量");
+    }
+    CC_CASE_END();
 }

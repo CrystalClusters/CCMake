@@ -5,7 +5,13 @@
 
 #include "test_header.h"
 
+#include <stdlib.h>
 #include <string.h>
+
+#ifdef CC_WINDOWS
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 typedef struct test_suite {
     const char *name;
@@ -33,6 +39,134 @@ static const test_suite g_suites[] = {    { "CMD", "命令行解析", test_cmd }
 };
 
 #define SUITE_COUNT ((CCUINT32)(sizeof(g_suites) / sizeof(g_suites[0])))
+
+static const char *g_test_program_path = NULL;
+
+const char *test_program_path(void)
+{
+    return g_test_program_path;
+}
+
+char cc_test_stream_byte(CCUINT32 offset, CCUINT32 total)
+{
+    const CCUINT32 prefix_len =
+        (CCUINT32)(sizeof(CC_TEST_STREAM_PREFIX) - 1);
+    const CCUINT32 suffix_len =
+        (CCUINT32)(sizeof(CC_TEST_STREAM_SUFFIX) - 1);
+    if (offset < prefix_len)
+        return CC_TEST_STREAM_PREFIX[offset];
+    if (suffix_len <= total && offset >= total - suffix_len)
+        return CC_TEST_STREAM_SUFFIX[
+            offset - (total - suffix_len)
+        ];
+    return (char)('a' + (offset % 26u));
+}
+
+CCBOOL cc_test_stream_matches(
+    const char *data, CCUINT32 len, CCUINT32 total
+)
+{
+    if (!data || len != total)
+        return CCFALSE;
+    for (CCUINT32 i = 0; i < total; i++)
+    {
+        if (data[i] != cc_test_stream_byte(i, total))
+            return CCFALSE;
+    }
+    return CCTRUE;
+}
+
+static CCBOOL inner_parse_u32(
+    const char *text, CCUINT32 *out
+)
+{
+    if (!text || !*text || !out)
+        return CCFALSE;
+    CCUINT64 value = 0;
+    for (const char *p = text; *p; p++)
+    {
+        if (*p < '0' || *p > '9')
+            return CCFALSE;
+        value = value * 10 + (CCUINT64)(*p - '0');
+        if (value > (CCUINT64)0xFFFFFFFFu)
+            return CCFALSE;
+    }
+    *out = (CCUINT32)value;
+    return CCTRUE;
+}
+
+static CCBOOL inner_write_stream(
+    FILE *stream, const char *chunk, CCUINT32 len
+)
+{
+    if (fwrite(chunk, 1, (size_t)len, stream) != (size_t)len)
+        return CCFALSE;
+    return fflush(stream) == 0 ? CCTRUE : CCFALSE;
+}
+
+static CCBOOL inner_subprocess_output(
+    const char *target, CCUINT32 size
+)
+{
+    char chunk[4096];
+    CCUINT32 offset = 0;
+    while (offset < size)
+    {
+        CCBOOL both = strcmp(target, "both") == 0;
+        CCUINT32 step = both ? 2048u : (CCUINT32)sizeof(chunk);
+        CCUINT32 len = size - offset;
+        if (len > step)
+            len = step;
+        for (CCUINT32 i = 0; i < len; i++)
+            chunk[i] = cc_test_stream_byte(offset + i, size);
+
+        FILE *stream = stdout;
+        if (strcmp(target, "stderr") == 0 ||
+            (both && ((offset / 2048u) % 2u) != 0))
+            stream = stderr;
+        if (!inner_write_stream(stream, chunk, len))
+            return CCFALSE;
+        offset += len;
+    }
+    return CCTRUE;
+}
+
+static int inner_subprocess_env(int argc, char **argv)
+{
+    for (int i = 3; i < argc; i++)
+    {
+        const char *value = getenv(argv[i]);
+        if (!value)
+            value = "";
+        if (fputs(argv[i], stdout) == EOF ||
+            fputc('=', stdout) == EOF ||
+            fputs(value, stdout) == EOF)
+            return 125;
+        if (i + 1 < argc && fputc('|', stdout) == EOF)
+            return 125;
+    }
+    return fflush(stdout) == 0 ? 0 : 125;
+}
+
+static int inner_test_subprocess(int argc, char **argv)
+{
+    if (argc < 4)
+        return 2;
+    if (strcmp(argv[2], "env") == 0)
+        return inner_subprocess_env(argc, argv);
+
+    if (argc != 5)
+        return 2;
+    CCUINT32 size = 0;
+    CCUINT32 exit_code = 0;
+    if (!inner_parse_u32(argv[3], &size) ||
+        !inner_parse_u32(argv[4], &exit_code) ||
+        exit_code > 255u)
+        return 2;
+    if (!inner_subprocess_output(argv[2], size))
+        return 125;
+    return (int)exit_code;
+}
 
 static void inner_print_usage(void)
 {
@@ -78,6 +212,16 @@ int main(int argc, char **argv)
     const char *suite = NULL;
     int index;
     int failed;
+
+    g_test_program_path = argv[0];
+    if (argc > 1 && strcmp(argv[1], "--test-subprocess") == 0)
+    {
+#ifdef CC_WINDOWS
+        _setmode(_fileno(stdout), _O_BINARY);
+        _setmode(_fileno(stderr), _O_BINARY);
+#endif
+        return inner_test_subprocess(argc, argv);
+    }
 
     for (int i = 1; i < argc; i++)
     {

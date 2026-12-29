@@ -10,6 +10,16 @@
 
 #include "test_harness.h"
 
+#define CC_TEST_STREAM_PREFIX "[[CCMAKE-STREAM-BEGIN]]"
+#define CC_TEST_STREAM_SUFFIX "[[CCMAKE-STREAM-END]]"
+#define CC_TEST_STREAM_SIZE (128u * 1024u)
+
+const char *test_program_path(void);
+char cc_test_stream_byte(CCUINT32 offset, CCUINT32 total);
+CCBOOL cc_test_stream_matches(
+    const char *data, CCUINT32 len, CCUINT32 total
+);
+
 /* 进程内测试套件；每个套件内部用 CC_CASE 显式标记用例编号。 */
 void test_cmd(void);
 void test_mc_locate(void);

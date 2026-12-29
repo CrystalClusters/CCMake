@@ -28,6 +28,8 @@ typedef struct mk_process_result {
     CCINT32 exit_code;
     CCINT32 signal;
     CCBOOL capture_failed;
+    const char *error;
+    CCUINT32 os_error;
     MKString output;
 } MKProcessResult;
 
@@ -37,6 +39,10 @@ CCBOOL mk_process_start(MKProcess *process);
 CCBOOL mk_process_wait(MKProcess *process, MKProcessResult *out);
 void mk_process_terminate(MKProcess *process);
 void mk_process_destroy(MKProcess *process);
+/* 返回静态失败原因；os_error 可为 NULL，所有权不转移 */
+const char *mk_process_get_error(
+    const MKProcess *process, CCUINT32 *os_error
+);
 void mk_process_result_clear(MKProcessResult *result);
 
 #endif

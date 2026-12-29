@@ -3,7 +3,7 @@
  * Copyright (c) 2026 by lizaterop@gmail.com, All Rights Reserved.
  */
 
-#include "test_harness.h"
+#include "test_header.h"
 
 #include "mk/mk_executor.h"
 
@@ -34,6 +34,25 @@ static void action_clear(MKAction *action)
     if (action->env)
         mk_list_destroy(action->env);
     memset(action, 0, sizeof(*action));
+}
+
+static CCBOOL action_init_exec(
+    MKAction *action, const char *program
+)
+{
+    memset(action, 0, sizeof(*action));
+    action->kind = MK_ACTION_EXEC;
+    action->args = mk_list_create(MK_VALUE_STRING);
+    if (!action->args)
+        return CCFALSE;
+    if (!mk_string_set(
+            &action->program, program, (CCUINT32)strlen(program)
+        ))
+    {
+        action_clear(action);
+        return CCFALSE;
+    }
+    return CCTRUE;
 }
 
 static void exec_case_files(void)
@@ -175,9 +194,206 @@ static void exec_case_output(void)
     CC_CASE_END();
 }
 
+static void exec_case_missing_program(void)
+{
+    CC_CASE("EXEC-004", "缺失可执行文件诊断上下文");
+    MKAction action;
+    const char *program = "out/mk_exec_missing_program";
+    CC_CHECK(action_init_exec(&action, program), "动作初始化");
+    CC_CHECK(action_add_arg(&action, "--probe"), "参数初始化");
+    CC_CHECK(
+        mk_string_set(&action.cwd, "out", 3),
+        "工作目录设置"
+    );
+
+    MKDiagnostic diagnostic;
+    mk_diagnostic_init(&diagnostic);
+    MKExecutor *executor = mk_executor_create(NULL, &diagnostic);
+    CC_CHECK(executor != NULL, "Executor 创建");
+    MKExecutorResult result;
+    CC_CHECK(
+        !mk_executor_run_actions(executor, &action, 1, &result),
+        "缺失程序执行失败"
+    );
+    CC_CHECK(!result.success, "结果标记失败");
+    CC_CHECK(result.message != NULL, "诊断消息存在");
+    if (result.message)
+    {
+        CC_CHECK(
+            strstr(result.message, program) != NULL,
+            "消息包含程序路径"
+        );
+        CC_CHECK(
+            strstr(result.message, "--probe") != NULL,
+            "消息包含关键参数"
+        );
+        CC_CHECK(
+            strstr(result.message, "工作目录=\"out\"") != NULL,
+            "消息包含工作目录"
+        );
+        CC_CHECK(
+            strstr(result.message, "原因=") != NULL,
+            "消息包含失败原因"
+        );
+        CC_CHECK(
+            strstr(result.message, "系统错误码=") != NULL,
+            "消息包含系统错误码"
+        );
+    }
+
+    mk_executor_result_clear(&result);
+    action_clear(&action);
+    mk_executor_destroy(executor);
+    mk_diagnostic_clear(&diagnostic);
+    CC_CASE_END();
+}
+
+static void exec_case_nonzero_exit(void)
+{
+    CC_CASE("EXEC-005", "非零退出诊断上下文");
+    MKAction action;
+    const char *program = test_program_path();
+    CC_CHECK(action_init_exec(&action, program), "动作初始化");
+    CC_CHECK(
+        action_add_arg(&action, "--test-subprocess"),
+        "子进程模式参数"
+    );
+    CC_CHECK(action_add_arg(&action, "stderr"), "输出流参数");
+    CC_CHECK(action_add_arg(&action, "131072"), "输出长度参数");
+    CC_CHECK(action_add_arg(&action, "7"), "退出码参数");
+
+    MKDiagnostic diagnostic;
+    mk_diagnostic_init(&diagnostic);
+    MKExecutor *executor = mk_executor_create(NULL, &diagnostic);
+    CC_CHECK(executor != NULL, "Executor 创建");
+    MKExecutorResult result;
+    CC_CHECK(
+        !mk_executor_run_actions(executor, &action, 1, &result),
+        "非零退出执行失败"
+    );
+    CC_CHECK(!result.success, "结果标记失败");
+    CC_CHECK_EQ_I64(
+        "执行退出码", 7, (CCINT64)result.exit_code
+    );
+    CC_CHECK_EQ_I64(
+        "完整输出长度", CC_TEST_STREAM_SIZE,
+        (CCINT64)result.output.len
+    );
+    CC_CHECK(
+        cc_test_stream_matches(
+            result.output.data, result.output.len,
+            CC_TEST_STREAM_SIZE
+        ),
+        "失败输出完整"
+    );
+    CC_CHECK(result.message != NULL, "诊断消息存在");
+    if (result.message)
+    {
+        CC_CHECK(
+            strstr(result.message, program) != NULL,
+            "消息包含程序路径"
+        );
+        CC_CHECK(
+            strstr(result.message, "--test-subprocess") != NULL,
+            "消息包含关键参数"
+        );
+        CC_CHECK(
+            strstr(result.message, "退出码=7") != NULL,
+            "消息包含退出码"
+        );
+        CC_CHECK(
+            strstr(result.message, "原因=") != NULL,
+            "消息包含失败原因"
+        );
+    }
+
+    mk_executor_result_clear(&result);
+    action_clear(&action);
+    mk_executor_destroy(executor);
+    mk_diagnostic_clear(&diagnostic);
+    CC_CASE_END();
+}
+
+static void exec_case_capture_limit(void)
+{
+    CC_CASE("EXEC-006", "捕获超限诊断上下文");
+    MKAction action;
+    const char *program = test_program_path();
+    CC_CHECK(action_init_exec(&action, program), "动作初始化");
+    CC_CHECK(
+        action_add_arg(&action, "--test-subprocess"),
+        "子进程模式参数"
+    );
+    CC_CHECK(action_add_arg(&action, "stderr"), "输出流参数");
+    CC_CHECK(action_add_arg(&action, "131072"), "输出长度参数");
+    CC_CHECK(action_add_arg(&action, "0"), "退出码参数");
+
+    MKExecutionPolicy policy;
+    mk_execution_policy_init(&policy);
+    policy.max_output_capture = 64;
+    MKDiagnostic diagnostic;
+    mk_diagnostic_init(&diagnostic);
+    MKExecutor *executor = mk_executor_create(
+        &policy, &diagnostic
+    );
+    CC_CHECK(executor != NULL, "Executor 创建");
+    MKExecutorResult result;
+    CC_CHECK(
+        !mk_executor_run_actions(executor, &action, 1, &result),
+        "捕获超限执行失败"
+    );
+    CC_CHECK(!result.success, "结果标记失败");
+    CC_CHECK_EQ_I64(
+        "执行退出码", 0, (CCINT64)result.exit_code
+    );
+    CC_CHECK_EQ_I64(
+        "截断输出长度", 64, (CCINT64)result.output.len
+    );
+
+    char expected[64];
+    for (CCUINT32 i = 0; i < (CCUINT32)sizeof(expected); i++)
+        expected[i] = cc_test_stream_byte(
+            i, CC_TEST_STREAM_SIZE
+        );
+    CC_CHECK_EQ_MEM(
+        "截断前缀",
+        expected, sizeof(expected),
+        result.output.data, result.output.len
+    );
+    CC_CHECK(result.message != NULL, "诊断消息存在");
+    if (result.message)
+    {
+        CC_CHECK(
+            strstr(result.message, program) != NULL,
+            "消息包含程序路径"
+        );
+        CC_CHECK(
+            strstr(result.message, "--test-subprocess") != NULL,
+            "消息包含关键参数"
+        );
+        CC_CHECK(
+            strstr(result.message, "退出码=0") != NULL,
+            "消息包含退出码"
+        );
+        CC_CHECK(
+            strstr(result.message, "输出捕获超过限制") != NULL,
+            "消息包含捕获超限原因"
+        );
+    }
+
+    mk_executor_result_clear(&result);
+    action_clear(&action);
+    mk_executor_destroy(executor);
+    mk_diagnostic_clear(&diagnostic);
+    CC_CASE_END();
+}
+
 void test_mk_executor(void)
 {
     exec_case_files();
     exec_case_process();
     exec_case_output();
+    exec_case_missing_program();
+    exec_case_nonzero_exit();
+    exec_case_capture_limit();
 }

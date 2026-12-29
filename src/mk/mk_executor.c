@@ -16,6 +16,7 @@
 #include <cc_encoding.h>
 #include <cchost.h>
 
+#include <stdio.h>
 #include <string.h>
 
 #define MK_EXECUTOR_COMMENT CC_DBG_REL_TAG(".mk 执行", NULL)
@@ -23,6 +24,7 @@
 struct mk_executor {
     MKExecutionPolicy policy;
     MKDiagnostic *diagnostic;
+    MKString message;
 };
 
 static CCUINT32 mk_executor_list_count(const MKList *list)
@@ -56,6 +58,148 @@ static char **mk_executor_list_strings(const MKList *list)
 static char *mk_executor_local_path(const char *path)
 {
     return cc_utf8_to_local(path, CC_LOCAL_SYSTEM);
+}
+
+static CCBOOL mk_executor_append_text(
+    MKString *message, const char *text
+)
+{
+    return mk_string_append(
+        message, text, (CCUINT32)strlen(text)
+    );
+}
+
+static CCBOOL mk_executor_append_integer(
+    MKString *message, CCINT64 value
+)
+{
+    char text[32];
+    int count = snprintf(
+        text, sizeof(text), "%lld", (long long)value
+    );
+    if (count <= 0 || (CCUINT32)count >= sizeof(text))
+        return CCFALSE;
+    return mk_string_append(message, text, (CCUINT32)count);
+}
+
+static CCBOOL mk_executor_append_quoted(
+    MKString *message, const char *data, CCUINT32 len
+)
+{
+    if (!mk_string_append(message, "\"", 1))
+        return CCFALSE;
+    CCUINT32 start = 0;
+    for (CCUINT32 i = 0; i < len; i++)
+    {
+        if (data[i] != '"')
+            continue;
+        if (i > start &&
+            !mk_string_append(message, data + start, i - start))
+            return CCFALSE;
+        if (!mk_string_append(message, "\\\"", 2))
+            return CCFALSE;
+        start = i + 1;
+    }
+    if (len > start &&
+        !mk_string_append(message, data + start, len - start))
+        return CCFALSE;
+    return mk_string_append(message, "\"", 1);
+}
+
+static CCBOOL mk_executor_build_process_message(
+    MKExecutor *executor,
+    const MKAction *action,
+    const char *headline,
+    const MKProcessResult *process_result,
+    const char *reason,
+    CCUINT32 os_error
+)
+{
+    MKString *message = &executor->message;
+    mk_string_clear(message);
+    if (!mk_executor_append_text(message, headline) ||
+        !mk_executor_append_text(message, "：程序=") ||
+        !mk_executor_append_quoted(
+            message, action->program.data, action->program.len
+        ) ||
+        !mk_executor_append_text(message, "；参数="))
+        goto Failed;
+
+    CCUINT32 argc = mk_executor_list_count(action->args);
+    if (argc == 0 &&
+        !mk_executor_append_text(message, "(无)"))
+        goto Failed;
+    for (CCUINT32 i = 0; i < argc; i++)
+    {
+        const MKValue *value = mk_list_at(action->args, i);
+        if (i > 0 && !mk_executor_append_text(message, " "))
+            goto Failed;
+        if (!mk_executor_append_quoted(
+                message, value->as.string.data,
+                value->as.string.len
+            ))
+            goto Failed;
+    }
+
+    if (action->cwd.len > 0 &&
+        (!mk_executor_append_text(message, "；工作目录=") ||
+         !mk_executor_append_quoted(
+             message, action->cwd.data, action->cwd.len
+         )))
+        goto Failed;
+
+    if (process_result && process_result->signal != 0)
+    {
+        if (!mk_executor_append_text(message, "；信号=") ||
+            !mk_executor_append_integer(
+                message, (CCINT64)process_result->signal
+            ))
+            goto Failed;
+    }
+    else if (process_result && process_result->exited)
+    {
+        if (!mk_executor_append_text(message, "；退出码=") ||
+            !mk_executor_append_integer(
+                message, (CCINT64)process_result->exit_code
+            ))
+            goto Failed;
+    }
+    if (reason && *reason)
+    {
+        if (!mk_executor_append_text(message, "；原因=") ||
+            !mk_executor_append_text(message, reason))
+            goto Failed;
+    }
+    if (os_error != 0)
+    {
+        if (!mk_executor_append_text(message, "；系统错误码=") ||
+            !mk_executor_append_integer(
+                message, (CCINT64)os_error
+            ))
+            goto Failed;
+    }
+    return CCTRUE;
+
+Failed:
+    mk_string_clear(message);
+    return CCFALSE;
+}
+
+static const char *mk_executor_set_process_message(
+    MKExecutor *executor,
+    const MKAction *action,
+    const char *headline,
+    const MKProcessResult *process_result,
+    const char *reason,
+    CCUINT32 os_error
+)
+{
+    if (mk_executor_build_process_message(
+            executor, action, headline, process_result,
+            reason, os_error
+        ))
+        return executor->message.data;
+    return headline;
 }
 
 static CCBOOL mk_executor_file_action(const MKAction *action)
@@ -119,7 +263,12 @@ static CCBOOL mk_executor_exec(
         if (envp)
             ccalloc(envp, 0, NULL);
         result->success = CCFALSE;
-        result->message = "参数内存分配失败";
+        MKProcessResult no_result;
+        memset(&no_result, 0, sizeof(no_result));
+        result->message = mk_executor_set_process_message(
+            executor, action, "进程参数准备失败", &no_result,
+            "参数内存分配失败", 0
+        );
         return CCFALSE;
     }
 
@@ -131,50 +280,103 @@ static CCBOOL mk_executor_exec(
     spec.working_dir = action->cwd.len ? action->cwd.data : NULL;
     spec.capture_limit = executor->policy.max_output_capture;
     MKProcess *process = mk_process_create(&spec);
-    CCBOOL ok = process && mk_process_start(process);
     MKProcessResult process_result;
     memset(&process_result, 0, sizeof(process_result));
-    if (ok)
-        ok = mk_process_wait(process, &process_result);
-    if (!ok)
+    CCBOOL ok = CCFALSE;
+    CCBOOL start_ok = CCFALSE;
+    if (process)
+        start_ok = mk_process_start(process);
+    if (!process)
     {
         result->success = CCFALSE;
-        result->message = "进程启动或等待失败";
+        result->message = mk_executor_set_process_message(
+            executor, action, "进程创建失败", &process_result,
+            "进程对象内存分配失败", 0
+        );
+    }
+    else if (!start_ok)
+    {
+        CCUINT32 os_error = 0;
+        const char *reason = mk_process_get_error(
+            process, &os_error
+        );
+        result->success = CCFALSE;
+        result->message = mk_executor_set_process_message(
+            executor, action, "进程启动失败", &process_result,
+            reason ? reason : "进程启动失败", os_error
+        );
     }
     else
     {
-        CCBOOL output_failed = CCFALSE;
-        if (process_result.output.len > 0)
-        {
-            if (!mk_string_append(
-                    &result->output, process_result.output.data,
-                    process_result.output.len
-                ))
-                output_failed = CCTRUE;
-        }
-        if (output_failed)
+        ok = mk_process_wait(process, &process_result);
+    }
+
+    if (process && start_ok)
+    {
+        if (process_result.output.len > 0 &&
+            !mk_string_set(
+                &result->output, process_result.output.data,
+                process_result.output.len
+            ))
         {
             result->success = CCFALSE;
-            result->message = "输出缓存失败";
+            result->message = mk_executor_set_process_message(
+                executor, action, "输出缓存失败", &process_result,
+                "输出结果内存分配失败", 0
+            );
+        }
+        else if (!ok)
+        {
+            const char *headline = process_result.exited
+                ? "进程执行失败" : "进程等待失败";
+            result->success = CCFALSE;
+            result->message = mk_executor_set_process_message(
+                executor, action, headline,
+                &process_result,
+                process_result.error
+                    ? process_result.error : "等待子进程或输出失败",
+                process_result.os_error
+            );
         }
         else if (process_result.capture_failed)
         {
             result->success = CCFALSE;
-            result->message = "输出捕获超过限制";
+            result->message = mk_executor_set_process_message(
+                executor, action, "输出捕获失败",
+                &process_result,
+                process_result.error
+                    ? process_result.error : "输出捕获超过限制",
+                process_result.os_error
+            );
         }
         else if (process_result.signal != 0)
         {
             result->success = CCFALSE;
-            result->message = "进程被信号终止";
+            result->message = mk_executor_set_process_message(
+                executor, action, "进程被信号终止",
+                &process_result,
+                process_result.error
+                    ? process_result.error : "进程被信号终止",
+                process_result.os_error
+            );
         }
         else if (process_result.exit_code != 0)
         {
             result->success = CCFALSE;
-            result->message = "进程退出码非零";
+            result->message = mk_executor_set_process_message(
+                executor, action, "进程退出码非零",
+                &process_result,
+                process_result.error
+                    ? process_result.error : "退出码非零",
+                process_result.os_error
+            );
         }
         else
+        {
             result->success = CCTRUE;
-        result->exit_code = process_result.exit_code;
+        }
+        if (process_result.exited)
+            result->exit_code = process_result.exit_code;
     }
     mk_process_result_clear(&process_result);
     if (process)
@@ -227,13 +429,17 @@ MKExecutor *mk_executor_create(
     else
         mk_execution_policy_init(&executor->policy);
     executor->diagnostic = diagnostic;
+    mk_string_init(&executor->message);
     return executor;
 }
 
 void mk_executor_destroy(MKExecutor *executor)
 {
     if (executor)
+    {
+        mk_string_clear(&executor->message);
         ccalloc(executor, 0, NULL);
+    }
 }
 
 void mk_executor_result_clear(MKExecutorResult *result)
