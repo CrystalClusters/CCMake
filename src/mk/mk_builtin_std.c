@@ -14,6 +14,7 @@
 #endif
 
 #include "mk_builtin.h"
+#include "mk_depfile.h"
 #include "mk_executor.h"
 #include "mk_runtime.h"
 #include "mk_safe.h"
@@ -1184,6 +1185,179 @@ static CCBOOL builtin_file_newer(MKBuiltinCall *call)
 }
 
 /* ============================================================================
+ * 构建缓存
+ * ========================================================================== */
+
+static CCBOOL builtin_cache_command_args(
+    MKBuiltinCall *call, MKValue **key,
+    MKValue **program, MKValue **args
+)
+{
+    if (!builtin_arg_count(call, 3, 3) ||
+        !builtin_expect(call, 0, MK_VALUE_STRING, key) ||
+        !builtin_expect(call, 1, MK_VALUE_STRING, program) ||
+        !builtin_expect_string_list(call, 2, args))
+    {
+        return CCFALSE;
+    }
+    return CCTRUE;
+}
+
+static CCBOOL builtin_cache_command_argv(
+    const MKValue *list, const char ***out, CCUINT32 *count
+)
+{
+    *out = NULL;
+    *count = mk_list_count(list->as.list);
+    if (*count == 0)
+        return CCTRUE;
+    const char **argv = (const char **)ccalloc(
+        NULL, (CCUINT64)(*count) * sizeof(*argv),
+        MK_BUILTIN_STD_COMMENT
+    );
+    if (!argv)
+        return CCFALSE;
+    for (CCUINT32 i = 0; i < *count; i++)
+    {
+        const MKValue *item = mk_list_at(list->as.list, i);
+        if (!item || item->type != MK_VALUE_STRING)
+        {
+            ccalloc(argv, 0, NULL);
+            return CCFALSE;
+        }
+        argv[i] = item->as.string.data;
+    }
+    *out = argv;
+    return CCTRUE;
+}
+
+static CCBOOL builtin_cache_command_changed(MKBuiltinCall *call)
+{
+    MKValue *key = NULL;
+    MKValue *program = NULL;
+    MKValue *args = NULL;
+    if (!builtin_cache_command_args(
+            call, &key, &program, &args
+        ))
+    {
+        return CCFALSE;
+    }
+    if (!ccmake_cache_available())
+        return mk_value_set_bool(call->out, CCTRUE);
+    if (key->as.string.len == 0)
+        return mk_builtin_error(call, "缓存键不能为空");
+    if (program->as.string.len == 0)
+        return mk_builtin_error(call, "缓存程序不能为空");
+
+    const char **argv = NULL;
+    CCUINT32 argc = 0;
+    if (!builtin_cache_command_argv(args, &argv, &argc))
+        return mk_builtin_error(call, "缓存命令参数分配失败");
+    CCBOOL changed = CCFALSE;
+    CCBOOL queried = ccmake_cache_command_changed(
+        key->as.string.data, program->as.string.data,
+        argv, argc, &changed
+    );
+    if (argv)
+        ccalloc(argv, 0, NULL);
+    if (!queried)
+        return mk_builtin_error(call, "命令缓存查询失败");
+    return mk_value_set_bool(call->out, changed);
+}
+
+static CCBOOL builtin_cache_command_save(MKBuiltinCall *call)
+{
+    MKValue *key = NULL;
+    MKValue *program = NULL;
+    MKValue *args = NULL;
+    if (!builtin_cache_command_args(
+            call, &key, &program, &args
+        ))
+    {
+        return CCFALSE;
+    }
+    if (!ccmake_cache_available())
+        return mk_builtin_error(call, "构建缓存未启用");
+    if (key->as.string.len == 0)
+        return mk_builtin_error(call, "缓存键不能为空");
+    if (program->as.string.len == 0)
+        return mk_builtin_error(call, "缓存程序不能为空");
+
+    const char **argv = NULL;
+    CCUINT32 argc = 0;
+    if (!builtin_cache_command_argv(args, &argv, &argc))
+        return mk_builtin_error(call, "缓存命令参数分配失败");
+    CCBOOL saved = ccmake_cache_command_save(
+        key->as.string.data, program->as.string.data,
+        argv, argc
+    );
+    if (argv)
+        ccalloc(argv, 0, NULL);
+    if (!saved)
+        return mk_builtin_error(call, "命令缓存保存失败");
+    return mk_value_set_void(call->out);
+}
+
+static CCBOOL builtin_cache_file_changed(MKBuiltinCall *call)
+{
+    MKValue *path = NULL;
+    if (!builtin_arg_count(call, 1, 1) ||
+        !builtin_expect(call, 0, MK_VALUE_STRING, &path))
+    {
+        return CCFALSE;
+    }
+    if (!ccmake_cache_available())
+        return mk_value_set_bool(call->out, CCTRUE);
+    CCBOOL changed = CCTRUE;
+    if (!ccmake_cache_file_changed(path->as.string.data, &changed))
+        return mk_builtin_error(call, "文件缓存查询失败");
+    return mk_value_set_bool(call->out, changed);
+}
+
+static CCBOOL builtin_cache_file_save(MKBuiltinCall *call)
+{
+    MKValue *path = NULL;
+    if (!builtin_arg_count(call, 1, 1) ||
+        !builtin_expect(call, 0, MK_VALUE_STRING, &path))
+    {
+        return CCFALSE;
+    }
+    if (!ccmake_cache_available())
+        return mk_builtin_error(call, "构建缓存未启用");
+    if (path->as.string.len == 0)
+        return mk_builtin_error(call, "缓存文件路径不能为空");
+    if (!ccmake_cache_file_save(path->as.string.data))
+    {
+        return mk_builtin_error(
+            call, "文件缓存保存失败：%s", path->as.string.data
+        );
+    }
+    return mk_value_set_void(call->out);
+}
+
+static CCBOOL builtin_depfile_newer(MKBuiltinCall *call)
+{
+    MKValue *target = NULL;
+    MKValue *depfile = NULL;
+    if (!builtin_arg_count(call, 2, 2) ||
+        !builtin_expect(call, 0, MK_VALUE_STRING, &target) ||
+        !builtin_expect(call, 1, MK_VALUE_STRING, &depfile))
+    {
+        return CCFALSE;
+    }
+    CCBOOL newer = CCTRUE;
+    const char *work_dir = mk_runtime_get_work_dir(call->runtime);
+    if (!mk_depfile_newer(
+            target->as.string.data, depfile->as.string.data,
+            work_dir, &newer
+        ))
+    {
+        return mk_builtin_error(call, "依赖文件解析失败");
+    }
+    return mk_value_set_bool(call->out, newer);
+}
+
+/* ============================================================================
  * 注册表
  * ========================================================================== */
 
@@ -1216,6 +1390,11 @@ static const MKBuiltinArg command_args[] = {
     {"args", {MK_VALUE_LIST, MK_VALUE_STRING}, CCFALSE},
     {"cwd", {MK_VALUE_STRING, MK_VALUE_VOID}, CCTRUE},
     {"env", {MK_VALUE_LIST, MK_VALUE_STRING}, CCTRUE}
+};
+static const MKBuiltinArg cache_command_args[] = {
+    {"key", {MK_VALUE_STRING, MK_VALUE_VOID}, CCFALSE},
+    {"program", {MK_VALUE_STRING, MK_VALUE_VOID}, CCFALSE},
+    {"args", {MK_VALUE_LIST, MK_VALUE_STRING}, CCFALSE}
 };
 static const MKBuiltinArg two_string_args[] = {
     {"from", {MK_VALUE_STRING, MK_VALUE_VOID}, CCFALSE},
@@ -1305,6 +1484,38 @@ static const MKBuiltinSpec standard_specs[] = {
         "file_newer", "file_newer(string, string) -> bool",
         two_string_args, 2, 2,
         MK_RET_BOOL_, MK_BUILTIN_READ_FS, builtin_file_newer
+    ),
+    MK_BUILTIN_SPEC(
+        "cache_command_changed",
+        "cache_command_changed(string, string, list<string>) -> bool",
+        cache_command_args, 3, 3,
+        MK_RET_BOOL_, MK_BUILTIN_READ_FS,
+        builtin_cache_command_changed
+    ),
+    MK_BUILTIN_SPEC(
+        "cache_command_save",
+        "cache_command_save(string, string, list<string>) -> void",
+        cache_command_args, 3, 3,
+        MK_RET_VOID_, MK_BUILTIN_BUILD_ACTION,
+        builtin_cache_command_save
+    ),
+    MK_BUILTIN_SPEC(
+        "cache_file_changed", "cache_file_changed(string) -> bool",
+        one_string_args, 1, 1,
+        MK_RET_BOOL_, MK_BUILTIN_READ_FS,
+        builtin_cache_file_changed
+    ),
+    MK_BUILTIN_SPEC(
+        "cache_file_save", "cache_file_save(string) -> void",
+        one_string_args, 1, 1,
+        MK_RET_VOID_, MK_BUILTIN_BUILD_ACTION,
+        builtin_cache_file_save
+    ),
+    MK_BUILTIN_SPEC(
+        "depfile_newer", "depfile_newer(string, string) -> bool",
+        two_string_args, 2, 2,
+        MK_RET_BOOL_, MK_BUILTIN_READ_FS,
+        builtin_depfile_newer
     ),
     MK_BUILTIN_SPEC(
         "command", "command(string, list<string> [, string [, list<string>]]) -> void",

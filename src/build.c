@@ -62,7 +62,10 @@ CCBOOL build_project(void)
 
     ok = mk_program_run_main(program);
     if (!ok)
+    {
         mk_diagnostic_print(&diagnostic, "构建");
+        (void)ccmake_cache_commit_explicit();
+    }
     else
         (void)ccmake_cache_commit();
 

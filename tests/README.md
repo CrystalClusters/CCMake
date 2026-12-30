@@ -10,6 +10,8 @@ tests/
   test_header.h           测试程序内部头文件（套件声明）
   test_harness.c/.h       用例、断言、统计与 stdout 捕获
   cmd/test_cmd.c          命令行解析用例
+  mk/test_cache.c         构建缓存、显式提交与 .d 解析用例
+  mk/test_cache_util.c/.h 缓存与依赖测试的输出目录夹具
   mc/test_mc_locate.c   MC 文件检查与定位用例
   mc/test_mc_parse.c    MC 内容解析用例
   mk/test_mk_lexer.c    MK 词法分析用例
@@ -40,6 +42,7 @@ tests/
 build.bat
 test.bat
 test.bat CMD
+test.bat CACHE
 test.bat MC
 test.bat PARSE
 test.bat VARS
@@ -62,6 +65,7 @@ test.bat MKPROGRAM
 bash build.sh
 bash test.sh
 bash test.sh CMD
+bash test.sh CACHE
 bash test.sh MC
 bash test.sh PARSE
 bash test.sh VARS
@@ -85,10 +89,11 @@ bash test.sh MKPROGRAM
 ## 覆盖范围
 
 - 帮助、版本与动作类参数的优先级；
-- 必填项、缺值、空值、非法值与位置参数；
+- 必填项、缺值、空值、非法值与位置参数；无 `-c` 的纯 `.mk` 参数收集、`-D` 应用及 `--dump-config` 动作前置校验；
 - `-c/-f/-C/-o` 字段写入、长格式、重复参数覆盖；
 - `-D`：一个 `-D` 多个键值对、重复键以后者为准、值中含 `=`；
-- `--dump-config` 的动作请求字段；
+- `--dump-config` 的动作请求字段与执行错误；
+- 缓存：`CCMC1` 读写与无效头忽略、命令长度前缀序列化、文件 MD5 比较、只读查询、显式提交、失败脚本的显式持久化、`.d` 续行、转义、盘符、注释与 `-MP` 空规则；
 - MC 定位：单文件、链式/菱形/重复 include、循环、注释与字符串、非法指令、缺失目标、任意后缀、根错误、BOM/CRLF/NUL/UTF-16、`-C`、绝对路径、空格路径、Windows 大小写去重、路径规范化与资源清理；
 - MC 解析：基本类型、嵌套对象、文件顺序、对象浅合并、`${ref}`、嵌套数组、数组对象、重复键、空容器、语法错误、`${find}`、内嵌 `${ref}`、注释、`-D` 覆盖与非法键，值深度边界、5000 层显式值帧栈、MC 动态追加边界、token/数组/对象预算、include 文件/边/深度预算、`${find}` 结果预算、浮点范围、引号内建函数、失败后复用；
 - 全局变量树：路径写入、覆盖、对象合并、数组、子树删除、键名规则、大量同层键、清空复用；
@@ -99,14 +104,14 @@ bash test.sh MKPROGRAM
 - MK 语句：变量/赋值、if/else、while/for-in、return/break/continue、悬空 else、表达式语句、语句错误；
 - MK Parser 压力：语法/表达式/类型深度、各类预算、5000 层显式栈类型/一元/嵌套块/嵌套 if/括号/列表/调用、大量声明、失败后复用、确定性随机字节输入；
 - MK Value：类型、标量判定、字符串所有权、列表深复制与文本化；
-- MK Builtin：注册表、纯计算、host_info、动作构造、find_files、error 格式与参数错误；
+- MK Builtin：注册表、纯计算、host_info、动作构造、find_files、缓存读写、依赖判定、error 格式与参数错误；
 - MK Semantic：模块/函数/块作用域、类型、const、函数与内建调用、配置引用、控制流返回检查、5000 层显式语句/表达式栈；
 - MK Runtime：模块级变量、while、函数/递归、列表/字符串、配置、for/break/continue、索引/除零/error 运行时错误、`MKExecutionPolicy`（步数/递归/时间/find 深度）、5000 层显式语句/表达式/调用/尾递归、线性/分支递归程序栈、通用语句上下文 VM、5000 层非 return 深递归与循环内递归；
 - MK Program：根模块、跨模块函数、通配/别名导入、`@include`、循环导入、导入错误、Program 执行策略、环境变量策略、进程/捕获策略与非法环境变量回退；
 - MK Process：常规输出、输出上限、128 KB `stderr` 输出、双流合并排空、捕获超限后的持续丢弃式读取、退出码以及 Windows 环境变量合并覆盖；
 - MK Executor：mkdir/copy/move/remove 动作、exec 动作、失败输出保留，以及缺失程序、非零退出、捕获超限的诊断上下文。
 
-测试直接调用 `parse_cmd` / `mc_locate` / `mc_parse` / MK Program API，不经过 `main`；命令行用例不受 `.mc`/`.mk` 解析影响。
+测试直接调用 `parse_cmd` / `mc_locate` / `mc_parse` / MK Program API / `build_project`，不经过 `main`；命令行用例不受 `.mc`/`.mk` 解析影响，失败脚本用例在输出目录内生成独立 `.mk` 文件。
 
 ## 断言方式
 

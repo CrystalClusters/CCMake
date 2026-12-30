@@ -4,8 +4,13 @@
  */
 
 #include "test_harness.h"
+#include "test_cache_util.h"
 
+#include "ccmake_cache.h"
 #include "mk/mk_builtin.h"
+#include "mk_test_context.h"
+
+#include <ccalloc.h>
 
 #include <string.h>
 
@@ -35,10 +40,10 @@ static CCBOOL make_string_list(
     return CCTRUE;
 }
 
-static CCBOOL call_builtin(
+static CCBOOL call_builtin_with_runtime(
     const MKBuiltinRegistry *registry, const char *name,
     MKValue *args, CCUINT32 argc, MKValue *out,
-    MKDiagnostic *diagnostic
+    MKDiagnostic *diagnostic, MKRuntime *runtime
 )
 {
     const MKBuiltinSpec *spec = mk_builtin_find(
@@ -51,7 +56,7 @@ static CCBOOL call_builtin(
     mk_value_init(out);
     MKBuiltinCall call;
     memset(&call, 0, sizeof(call));
-    call.runtime = NULL;
+    call.runtime = runtime;
     call.args = args;
     call.argc = argc;
     call.out = out;
@@ -60,6 +65,17 @@ static CCBOOL call_builtin(
     call.line = 1;
     call.col = 1;
     return spec->fn(&call);
+}
+
+static CCBOOL call_builtin(
+    const MKBuiltinRegistry *registry, const char *name,
+    MKValue *args, CCUINT32 argc, MKValue *out,
+    MKDiagnostic *diagnostic
+)
+{
+    return call_builtin_with_runtime(
+        registry, name, args, argc, out, diagnostic, NULL
+    );
 }
 
 void test_mk_builtin(void)
@@ -462,6 +478,440 @@ void test_mk_builtin(void)
         mk_value_clear(&missing);
         mk_diagnostic_clear(&diagnostic);
         mk_builtin_registry_destroy(registry);
+    }
+    CC_CASE_END();
+
+    /* ------------------------------------------------------------------
+     * MKB-CACHE-001 未启用缓存的内建行为
+     * ---------------------------------------------------------------- */
+    CC_CASE("MKB-CACHE-001", "未启用缓存的内建行为");
+    {
+        const char *names[] = {
+            "cache_command_changed",
+            "cache_command_save",
+            "cache_file_changed",
+            "cache_file_save",
+            "depfile_newer"
+        };
+        const CCUINT32 flags[] = {
+            MK_BUILTIN_READ_FS,
+            MK_BUILTIN_BUILD_ACTION,
+            MK_BUILTIN_READ_FS,
+            MK_BUILTIN_BUILD_ACTION,
+            MK_BUILTIN_READ_FS
+        };
+        MKBuiltinRegistry *registry = mk_builtin_registry_create();
+        CC_CHECK(registry != NULL, "创建注册表");
+        CC_CHECK(mk_builtin_register_standard(registry), "注册标准内建");
+        for (CCUINT32 i = 0; i < 5; i++)
+        {
+            const MKBuiltinSpec *spec = mk_builtin_find(
+                registry, names[i], (CCUINT32)strlen(names[i])
+            );
+            CC_CHECK(spec != NULL, "查找缓存相关内建");
+            CC_CHECK(
+                spec && spec->flags == flags[i],
+                "内建标志匹配"
+            );
+        }
+
+        MKDiagnostic diagnostic;
+        mk_diagnostic_init(&diagnostic);
+        MKValue key;
+        MKValue program;
+        const char *saved_args[] = {"-c", "a.c"};
+        MKValue args_list;
+        MKValue path;
+        MKValue args[3];
+        MKValue out;
+        CC_CHECK(make_string(&key, "obj.o"), "构造命令键");
+        CC_CHECK(make_string(&program, "cc"), "构造程序名");
+        CC_CHECK(
+            make_string_list(&args_list, saved_args, 2),
+            "构造命令参数"
+        );
+        CC_CHECK(
+            make_string(&path, "out/cache_builtin_disabled/file.c"),
+            "构造文件路径"
+        );
+
+        args[0] = key;
+        args[1] = program;
+        args[2] = args_list;
+        CC_CHECK(
+            call_builtin(
+                registry, "cache_command_changed",
+                args, 3, &out, &diagnostic
+            ),
+            "未启用命令查询调用"
+        );
+        CC_CHECK(
+            out.type == MK_VALUE_BOOL && out.as.boolean,
+            "未启用命令查询返回真"
+        );
+        mk_value_clear(&out);
+
+        CC_CHECK(
+            call_builtin(
+                registry, "cache_file_changed",
+                &path, 1, &out, &diagnostic
+            ),
+            "未启用文件查询调用"
+        );
+        CC_CHECK(
+            out.type == MK_VALUE_BOOL && out.as.boolean,
+            "未启用文件查询返回真"
+        );
+        mk_value_clear(&out);
+
+        CC_CHECK(
+            !call_builtin(
+                registry, "cache_command_save",
+                args, 3, &out, &diagnostic
+            ),
+            "未启用命令保存失败"
+        );
+        CC_CHECK(
+            diagnostic.message &&
+            strstr(diagnostic.message, "构建缓存未启用") != NULL,
+            "未启用命令保存诊断"
+        );
+        mk_value_clear(&out);
+
+        CC_CHECK(
+            !call_builtin(
+                registry, "cache_file_save",
+                &path, 1, &out, &diagnostic
+            ),
+            "未启用文件保存失败"
+        );
+        CC_CHECK(
+            diagnostic.message &&
+            strstr(diagnostic.message, "构建缓存未启用") != NULL,
+            "未启用文件保存诊断"
+        );
+        mk_value_clear(&out);
+
+        mk_value_clear(&path);
+        mk_value_clear(&args_list);
+        mk_value_clear(&program);
+        mk_value_clear(&key);
+        mk_diagnostic_clear(&diagnostic);
+        mk_builtin_registry_destroy(registry);
+    }
+    CC_CASE_END();
+
+    /* ------------------------------------------------------------------
+     * MKB-CACHE-002 命令缓存内建闭环
+     * ---------------------------------------------------------------- */
+    CC_CASE("MKB-CACHE-002", "命令缓存内建闭环");
+    {
+        const char *work_dir = "out/cache_builtin_command";
+        cache_test_reset_path(work_dir);
+        CC_CHECK(ccmake_cache_init(work_dir), "初始化缓存");
+        MKBuiltinRegistry *registry = mk_builtin_registry_create();
+        CC_CHECK(mk_builtin_register_standard(registry), "注册标准内建");
+        MKDiagnostic diagnostic;
+        mk_diagnostic_init(&diagnostic);
+
+        MKValue key;
+        MKValue program;
+        const char *saved_args[] = {"-c", "a.c"};
+        MKValue args_list;
+        MKValue args[3];
+        MKValue out;
+        CC_CHECK(make_string(&key, "obj.o"), "构造命令键");
+        CC_CHECK(make_string(&program, "cc"), "构造程序名");
+        CC_CHECK(
+            make_string_list(&args_list, saved_args, 2),
+            "构造命令参数"
+        );
+        args[0] = key;
+        args[1] = program;
+        args[2] = args_list;
+
+        CC_CHECK(
+            call_builtin(
+                registry, "cache_command_changed",
+                args, 3, &out, &diagnostic
+            ),
+            "首次命令查询"
+        );
+        CC_CHECK(
+            out.type == MK_VALUE_BOOL && out.as.boolean,
+            "首次命令为变更"
+        );
+        mk_value_clear(&out);
+
+        CC_CHECK(
+            call_builtin(
+                registry, "cache_command_save",
+                args, 3, &out, &diagnostic
+            ),
+            "命令保存"
+        );
+        CC_CHECK(out.type == MK_VALUE_VOID, "命令保存返回 void");
+        mk_value_clear(&out);
+
+        CC_CHECK(
+            call_builtin(
+                registry, "cache_command_changed",
+                args, 3, &out, &diagnostic
+            ),
+            "保存后命令查询"
+        );
+        CC_CHECK(
+            out.type == MK_VALUE_BOOL && !out.as.boolean,
+            "保存后命令保持一致"
+        );
+        mk_value_clear(&out);
+
+        ccmake_cache_shutdown();
+        mk_value_clear(&args_list);
+        mk_value_clear(&program);
+        mk_value_clear(&key);
+        mk_diagnostic_clear(&diagnostic);
+        mk_builtin_registry_destroy(registry);
+    }
+    CC_CASE_END();
+
+    /* ------------------------------------------------------------------
+     * MKB-CACHE-003 文件缓存内建闭环
+     * ---------------------------------------------------------------- */
+    CC_CASE("MKB-CACHE-003", "文件缓存内建闭环");
+    {
+        const char *work_dir = "out/cache_builtin_file";
+        cache_test_reset_path(work_dir);
+        char *file = cache_test_join(work_dir, "input.c");
+        CC_CHECK(
+            file && cache_test_write_text(file, "abc"),
+            "写入缓存文件"
+        );
+        CC_CHECK(ccmake_cache_init(work_dir), "初始化缓存");
+        MKBuiltinRegistry *registry = mk_builtin_registry_create();
+        CC_CHECK(mk_builtin_register_standard(registry), "注册标准内建");
+        MKDiagnostic diagnostic;
+        mk_diagnostic_init(&diagnostic);
+
+        MKValue path;
+        MKValue args[1];
+        MKValue out;
+        CC_CHECK(make_string(&path, "input.c"), "构造文件路径");
+        args[0] = path;
+
+        CC_CHECK(
+            call_builtin(
+                registry, "cache_file_changed",
+                args, 1, &out, &diagnostic
+            ),
+            "首次文件查询"
+        );
+        CC_CHECK(
+            out.type == MK_VALUE_BOOL && out.as.boolean,
+            "首次文件为变更"
+        );
+        mk_value_clear(&out);
+
+        CC_CHECK(
+            call_builtin(
+                registry, "cache_file_save",
+                args, 1, &out, &diagnostic
+            ),
+            "文件保存"
+        );
+        CC_CHECK(out.type == MK_VALUE_VOID, "文件保存返回 void");
+        mk_value_clear(&out);
+
+        CC_CHECK(
+            call_builtin(
+                registry, "cache_file_changed",
+                args, 1, &out, &diagnostic
+            ),
+            "保存后文件查询"
+        );
+        CC_CHECK(
+            out.type == MK_VALUE_BOOL && !out.as.boolean,
+            "保存后文件保持一致"
+        );
+        mk_value_clear(&out);
+
+        CC_CHECK(
+            file && cache_test_write_text(file, "xyz"),
+            "等长改写文件"
+        );
+        CC_CHECK(
+            call_builtin(
+                registry, "cache_file_changed",
+                args, 1, &out, &diagnostic
+            ),
+            "改写后文件查询"
+        );
+        CC_CHECK(
+            out.type == MK_VALUE_BOOL && out.as.boolean,
+            "改写后文件为变更"
+        );
+        mk_value_clear(&out);
+
+        ccmake_cache_shutdown();
+        mk_value_clear(&path);
+        mk_diagnostic_clear(&diagnostic);
+        mk_builtin_registry_destroy(registry);
+        if (file)
+            ccalloc(file, 0, NULL);
+    }
+    CC_CASE_END();
+
+    /* ------------------------------------------------------------------
+     * MKB-CACHE-004 保存参数拒绝
+     * ---------------------------------------------------------------- */
+    CC_CASE("MKB-CACHE-004", "保存参数拒绝");
+    {
+        const char *work_dir = "out/cache_builtin_errors";
+        cache_test_reset_path(work_dir);
+        CC_CHECK(ccmake_cache_init(work_dir), "初始化缓存");
+        MKBuiltinRegistry *registry = mk_builtin_registry_create();
+        CC_CHECK(mk_builtin_register_standard(registry), "注册标准内建");
+        MKDiagnostic diagnostic;
+        mk_diagnostic_init(&diagnostic);
+
+        MKValue empty_key;
+        MKValue program;
+        MKValue empty_args;
+        MKValue command_args[3];
+        MKValue missing;
+        MKValue out;
+        CC_CHECK(make_string(&empty_key, ""), "构造空键");
+        CC_CHECK(make_string(&program, "cc"), "构造程序名");
+        CC_CHECK(
+            make_string_list(&empty_args, NULL, 0),
+            "构造空参数表"
+        );
+        command_args[0] = empty_key;
+        command_args[1] = program;
+        command_args[2] = empty_args;
+        CC_CHECK(
+            !call_builtin(
+                registry, "cache_command_save",
+                command_args, 3, &out, &diagnostic
+            ),
+            "空键命令保存失败"
+        );
+        CC_CHECK(
+            diagnostic.message &&
+            strstr(diagnostic.message, "缓存键不能为空") != NULL,
+            "空键诊断"
+        );
+        mk_value_clear(&out);
+
+        CC_CHECK(
+            make_string(
+                &missing,
+                "out/cache_builtin_errors/absent.bin"
+            ),
+            "构造缺失路径"
+        );
+        CC_CHECK(
+            !call_builtin(
+                registry, "cache_file_save",
+                &missing, 1, &out, &diagnostic
+            ),
+            "缺失路径保存失败"
+        );
+        CC_CHECK(
+            diagnostic.message &&
+            strstr(diagnostic.message, "文件缓存保存失败") != NULL,
+            "缺失路径诊断"
+        );
+        mk_value_clear(&out);
+
+        ccmake_cache_shutdown();
+        mk_value_clear(&missing);
+        mk_value_clear(&empty_args);
+        mk_value_clear(&program);
+        mk_value_clear(&empty_key);
+        mk_diagnostic_clear(&diagnostic);
+        mk_builtin_registry_destroy(registry);
+    }
+    CC_CASE_END();
+
+    /* ------------------------------------------------------------------
+     * MKB-DEP-001 依赖判定内建闭环
+     * ---------------------------------------------------------------- */
+    CC_CASE("MKB-DEP-001", "依赖判定内建闭环");
+    {
+        const char *work_dir = "out/cache_builtin_dep";
+        cache_test_reset_path(work_dir);
+        char *target = cache_test_join(work_dir, "target.o");
+        char *dep = cache_test_join(work_dir, "source.h");
+        char *depfile = cache_test_join(work_dir, "target.d");
+        CC_CHECK(
+            target && dep &&
+            cache_test_write_text(dep, "source"),
+            "写入依赖"
+        );
+        cache_test_sleep_ms(30);
+        CC_CHECK(
+            target && cache_test_write_text(target, "object"),
+            "写入较新目标"
+        );
+        CC_CHECK(
+            depfile &&
+            cache_test_write_text(
+                depfile, "target.o: source.h\n"
+            ),
+            "写入依赖文件"
+        );
+
+        MKTestContext context;
+        mk_test_context_init(&context);
+        CC_CHECK(
+            mk_test_context_load(
+                &context, "func main() -> void {\n}\n"
+            ),
+            "加载依赖测试运行时"
+        );
+        CC_CHECK(
+            mk_test_context_configure(&context),
+            "配置依赖测试运行时"
+        );
+        if (context.runtime)
+            mk_runtime_set_work_dir(context.runtime, work_dir);
+        MKValue target_value;
+        MKValue depfile_value;
+        MKValue args[2];
+        MKValue out;
+        CC_CHECK(
+            make_string(&target_value, "target.o"),
+            "构造目标参数"
+        );
+        CC_CHECK(
+            make_string(&depfile_value, "target.d"),
+            "构造依赖文件参数"
+        );
+        args[0] = target_value;
+        args[1] = depfile_value;
+        CC_CHECK(
+            call_builtin_with_runtime(
+                context.builtins, "depfile_newer",
+                args, 2, &out, &context.diagnostic,
+                context.runtime
+            ),
+            "依赖判定调用"
+        );
+        CC_CHECK(
+            out.type == MK_VALUE_BOOL && !out.as.boolean,
+            "依赖未更新"
+        );
+        mk_value_clear(&out);
+        mk_value_clear(&depfile_value);
+        mk_value_clear(&target_value);
+        mk_test_context_clear(&context);
+        if (depfile)
+            ccalloc(depfile, 0, NULL);
+        if (dep)
+            ccalloc(dep, 0, NULL);
+        if (target)
+            ccalloc(target, 0, NULL);
     }
     CC_CASE_END();
 }

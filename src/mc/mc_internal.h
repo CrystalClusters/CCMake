@@ -158,6 +158,9 @@ CCBOOL mc_parse_into(
     CCMakeMCContext *ctx, CCVarTree *tree, CCBOOL apply_defines
 );
 
+/* 把命令行 -D 覆盖应用到变量树；无可应用字段时返回 CCTRUE。 */
+CCBOOL mc_apply_defines(CCVarTree *tree);
+
 /* 第二阶段诊断；返回 CCFALSE，便于 return 传播 */
 CCBOOL mc_parse_failf(
     const char *file,

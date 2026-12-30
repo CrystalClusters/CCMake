@@ -318,7 +318,7 @@ static CCBOOL _func_verbose_(void)
 
 
 
-// 这两个动作依赖 .mc 解析：解析阶段只记录请求，继续收集配置参数，由后续流程执行
+// 该动作依赖 .mc 解析：解析阶段只记录请求，继续收集配置参数，由后续流程执行
 static CCBOOL _func_dump_config_(void)
 {
     ccmake_global_var.action = CC_CMD_ACTION_DUMP_CONFIG;
@@ -345,7 +345,7 @@ static CCBOOL _func_help_(void)
     ccmake_global_var.stat = CC_CMD_FLAG_ACTION_DONE;
     g_index++;
     color_print(
-        "-c, --config <文件>          指定配置文件（必填，扩展名不限）\n"
+        "-c, --config <文件>          指定配置文件（可选，扩展名不限）\n"
         "-f, --file <文件>            指定 .mk 构建脚本（必填）\n"
         "-C, --directory <目录>       切换工作目录\n"
         "-D, --define <键=值>...      覆盖配置文件字段（可跟多个键值对）\n"
@@ -402,14 +402,6 @@ CCBOOL single_cmd()
 CCBOOL check_parse()
 {
     // 必填参数缺失时给出明确提示
-    if (!ccmake_global_var.mc_path)
-    {
-        color_print(
-            CC_TEXT_COLOR(CC_MAGENTA, CC_DEFAULT)
-            "缺少必填参数：-c/--config\n"
-        );
-        return CCFALSE;
-    }
     if (!ccmake_global_var.mk_path)
     {
         color_print(

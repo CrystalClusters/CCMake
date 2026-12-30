@@ -21,6 +21,15 @@ int main(int argc, char **argv)
         goto FailedtoParseCmd;
     if (ccmake_global_var.stat == CC_CMD_FLAG_ACTION_DONE)
         goto Done;
+    if (ccmake_global_var.action == CC_CMD_ACTION_DUMP_CONFIG &&
+        !ccmake_global_var.mc_path)
+    {
+        color_print(
+            CC_TEXT_COLOR(CC_MAGENTA, CC_DEFAULT)
+            "缺少参数：--dump-config 需要 -c/--config\n"
+        );
+        goto FailedtoParseCmd;
+    }
 
     // 步骤三，创建全局变量树；生命周期与 Done/Failed 的 deinit 成对
     if (!ccvar_global_init())

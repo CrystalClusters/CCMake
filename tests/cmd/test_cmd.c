@@ -4,8 +4,14 @@
  * Copyright (c) 2026 by lizaterop@gmail.com, All Rights Reserved.
  */
 
-#include "test_harness.h"
+#include "test_header.h"
 #include "ccmake_header.h"
+#include "ccvar.h"
+#include "mc/mc_internal.h"
+#include "mk/mk_process.h"
+
+#include <ccalloc.h>
+#include <ccpath.h>
 
 #include <errno.h>
 #include <stdio.h>
@@ -280,6 +286,10 @@ static void test_help_short(void)
     CC_CHECK_EQ_I64("stat", CC_CMD_FLAG_ACTION_DONE, ccmake_global_var.stat);
     CC_CHECK_EQ_I64("正文行数", 9, count_lines(g_out));
     CC_CHECK(text_has(g_out, "-c, --config"), "包含 -c 选项行");
+    CC_CHECK(
+        text_has(g_out, "（可选，扩展名不限）"),
+        "说明 -c 可选"
+    );
     CC_CHECK(text_has(g_out, "-D, --define"), "包含 -D 选项行");
     CC_CHECK(text_has(g_out, "-V, --version"), "包含 -V 选项行");
     CC_CHECK_EQ_STR("self_path", "ccmake", ccmake_global_var.self_path);
@@ -355,6 +365,22 @@ static void test_build_min(void)
     CC_CHECK(ccmake_global_var.output_dir == NULL, "未设置 output_dir");
     CC_CHECK_EQ_I64("action", CC_CMD_ACTION_NONE, ccmake_global_var.action);
     CC_CHECK_EQ_I64("verbose", CCFALSE, ccmake_global_var.verbose);
+    CC_CASE_END();
+    case_cleanup();
+}
+
+static void test_build_without_config(void)
+{
+    const char *argv[] = { "ccmake", "-f", "b.mk" };
+    CCBOOL ret;
+
+    CC_CASE("CMD-MSG-001", "仅指定 -f 时通过");
+    ret = run_parse(ARGC(argv), argv);
+    CC_CHECK_EQ_I64("返回值", CCTRUE, ret);
+    CC_CHECK_EQ_I64("stat", CC_CMD_FLAG_NEED_BUILD, ccmake_global_var.stat);
+    CC_CHECK_EQ_STR("mk_path", "b.mk", ccmake_global_var.mk_path);
+    CC_CHECK(ccmake_global_var.mc_path == NULL, "未设置 mc_path");
+    CC_CHECK_EQ_STR("解析阶段无输出", "", g_out);
     CC_CASE_END();
     case_cleanup();
 }
@@ -564,6 +590,116 @@ static void test_action_dump(void)
     case_cleanup();
 }
 
+static char *test_ccmake_program_path(void)
+{
+    char *self = ccpath_resolve(test_program_path(), NULL);
+    if (!self)
+        return NULL;
+    char *parent = ccpath_parent(self);
+    ccalloc(self, 0, NULL);
+    if (!parent)
+        return NULL;
+    const char *name =
+#ifdef CC_WINDOWS
+        "ccmake.exe";
+#else
+        "ccmake";
+#endif
+    char *path = ccpath_join(parent, name);
+    ccalloc(parent, 0, NULL);
+    return path;
+}
+
+static void test_action_dump_missing_config(void)
+{
+    const char *argv[] = {
+        "ccmake", "--dump-config", "-f", "unused.mk"
+    };
+    CC_CASE("CMD-ACTION-003", "--dump-config 缺少 -c 的执行错误");
+    CCBOOL ret = run_parse(ARGC(argv), argv);
+    CC_CHECK_EQ_I64("解析返回值", CCTRUE, ret);
+    CC_CHECK_EQ_I64(
+        "动作记录", CC_CMD_ACTION_DUMP_CONFIG,
+        ccmake_global_var.action
+    );
+    CC_CHECK(ccmake_global_var.mc_path == NULL, "未设置 mc_path");
+    case_cleanup();
+
+    char *program = test_ccmake_program_path();
+    CC_CHECK(program != NULL, "定位 ccmake 可执行文件");
+    if (program)
+    {
+        const char *proc_args[] = {
+            "--dump-config", "-f", "unused.mk", NULL
+        };
+        MKProcessSpec spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.program = program;
+        spec.argv = proc_args;
+        spec.capture_limit = 65536;
+        MKProcess *process = mk_process_create(&spec);
+        CC_CHECK(process != NULL, "创建子进程");
+        MKProcessResult result;
+        memset(&result, 0, sizeof(result));
+        CCBOOL waited = CCFALSE;
+        if (process)
+        {
+            CC_CHECK(mk_process_start(process), "启动子进程");
+            waited = mk_process_wait(process, &result);
+        }
+        CC_CHECK(waited, "等待子进程");
+        if (waited)
+        {
+            CC_CHECK(result.exited, "子进程退出");
+            CC_CHECK_EQ_I64(
+                "执行阶段退出码", 1,
+                (CCINT64)result.exit_code
+            );
+            CC_CHECK(
+                result.output.data &&
+                strstr(
+                    result.output.data,
+                    "缺少参数：--dump-config 需要 -c/--config"
+                ) != NULL,
+                "执行阶段错误提示"
+            );
+        }
+        mk_process_result_clear(&result);
+        if (process)
+            mk_process_destroy(process);
+        ccalloc(program, 0, NULL);
+    }
+    CC_CASE_END();
+}
+
+static void test_define_without_config(void)
+{
+    const char *argv[] = {
+        "ccmake", "-f", "b.mk", "-D", "mode=release"
+    };
+    CC_CASE("CMD-DEFINE-005", "无 -c 时向空变量树应用 -D");
+    CCBOOL ret = run_parse(ARGC(argv), argv);
+    CC_CHECK_EQ_I64("返回值", CCTRUE, ret);
+    CC_CHECK(ccmake_global_var.mc_path == NULL, "未设置 mc_path");
+    CCVarTree *tree = ccvar_create();
+    CC_CHECK(tree != NULL, "创建空变量树");
+    CC_CHECK(mc_apply_defines(tree), "应用 -D");
+    CCVarValue value;
+    memset(&value, 0, sizeof(value));
+    CC_CHECK(
+        ccvar_get(tree, "mode", &value) == CC_VAR_OK,
+        "读取 mode"
+    );
+    CC_CHECK_EQ_I64("mode 类型", CC_VAR_STRING, value.type);
+    CC_CHECK_EQ_MEM(
+        "mode 值", "release", 7,
+        value.as.string.data, value.as.string.len
+    );
+    ccvar_destroy(tree);
+    CC_CASE_END();
+    case_cleanup();
+}
+
 /* ============================================================================
  * 动作与错误的优先级
  * ============================================================================ */
@@ -659,9 +795,6 @@ typedef struct msg_case {
 } msg_case;
 
 static const msg_case g_msg_cases[] = {
-    { "CMD-MSG-001", "缺少 -c/--config",
-      { "ccmake", "-f", "b.mk", NULL },
-      "缺少必填参数：-c/--config\n" },
     { "CMD-MSG-002", "缺少 -f/--file",
       { "ccmake", "-c", "a.mc", NULL },
       "缺少必填参数：-f/--file\n" },
@@ -758,6 +891,7 @@ void test_cmd(void)
     test_version_short();
     test_version_long();
     test_build_min();
+    test_build_without_config();
     test_build_paths();
     test_build_long();
     test_build_long_flags();
@@ -767,7 +901,9 @@ void test_cmd(void)
     test_define_multi();
     test_define_long();
     test_define_value_equal();
+    test_define_without_config();
     test_action_dump();
+    test_action_dump_missing_config();
     test_priority_action_first();
     test_priority_error_first();
     test_order_help_first();

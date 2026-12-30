@@ -19,7 +19,9 @@ typedef struct test_suite {
     void (*run)(void);
 } test_suite;
 
-static const test_suite g_suites[] = {    { "CMD", "命令行解析", test_cmd },
+static const test_suite g_suites[] = {
+    { "CMD", "命令行解析", test_cmd },
+    { "CACHE", "构建缓存", test_cache },
     { "MC", "MC 文件检查与定位", test_mc_locate },
     { "PARSE", "MC 内容解析", test_mc_parse },
     { "VARS", "全局变量树", test_ccvar },

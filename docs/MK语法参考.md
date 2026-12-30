@@ -527,6 +527,74 @@ if (file_newer("src/main.c", "build/main.o")) {
 - 无缓存记录或内容变化返回 `true`，内容相同返回 `false`；
 - 可用于手动判断对象文件/可执行文件是否过期。
 
+### cache_command_changed
+
+```c
+cache_command_changed(key: string, program: string, args: list<string>) -> bool
+```
+
+判断指定命令记录相对缓存摘要是否发生变化。
+
+- 查询是只读操作，不写入缓存记录；
+- 缓存未启用、无对应记录或摘要不一致时返回 `true`；
+- 键、程序、参数均未变化时返回 `false`；
+- 序列化对程序和每个参数使用长度前缀，`{"a b", "c"}` 与 `{"a", "b c"}` 视为不同参数；
+- `key` 与 `program` 不得为空。
+
+### cache_command_save
+
+```c
+cache_command_save(key: string, program: string, args: list<string>) -> void
+```
+
+保存或覆盖命令记录，并标记为显式持久化记录。
+
+- 缓存未启用、`key` 为空、`program` 为空、序列化失败或摘要写入失败时报告构建错误；
+- 该调用属于构建动作，正常提交与失败路径显式提交均写出记录；
+- 参数使用与 `cache_command_changed` 相同的长度前缀序列化。
+
+### cache_file_changed
+
+```c
+cache_file_changed(path: string) -> bool
+```
+
+判断文件相对缓存记录是否发生变化。
+
+- 查询是只读操作，不修改缓存或状态文件；
+- 路径按当前工作目录规范化；
+- 缓存未启用、文件不存在、无记录、文件长度变化或内容 MD5 不一致时返回 `true`；
+- 长度与 MD5 均一致时返回 `false`。
+
+### cache_file_save
+
+```c
+cache_file_save(path: string) -> void
+```
+
+计算文件长度、修改时间与 MD5，保存或覆盖文件记录，并标记为显式持久化记录。
+
+- 路径按当前工作目录解析；
+- 缓存未启用、路径为空、文件不存在、读取失败或摘要失败时报告构建错误；
+- 该调用属于构建动作，正常提交与失败路径显式提交均写出记录。
+
+### depfile_newer
+
+```c
+depfile_newer(target: string, depfile: string) -> bool
+```
+
+解析 `gcc -MMD -MF -MP` 生成的 `.d` 依赖文件，并判断任一依赖是否晚于目标。
+
+- `target` 与 `depfile` 按当前工作目录解析；
+- 目标不存在、依赖文件不存在、依赖文件不可读取或不包含任何规则时返回 `true`；
+- 识别反斜杠 LF 或 CRLF 续行，折叠为空白；
+- 忽略非转义 `#` 引导的注释；
+- 支持 `\ `、`\#`、`\\` 与 `$$` 转义；
+- 规则头中的 Windows 盘符冒号不视为目标分隔符；
+- `-MP` 产生的 `foo.h:` 空依赖规则有效；
+- 任一依赖缺失或修改时间晚于目标时返回 `true`，全部依赖存在且不晚于目标时返回 `false`。
+
 ## 手动增量控制
 
 是否执行动作由脚本条件决定：

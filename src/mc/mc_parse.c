@@ -1223,6 +1223,13 @@ CCBOOL mc_parse_into(
     /* -D 覆盖：全部文件之后应用，优先级最高；键按路径段解释 */
     if (!apply_defines)
         return CCTRUE;
+    return mc_apply_defines(tree);
+}
+
+CCBOOL mc_apply_defines(CCVarTree *tree)
+{
+    if (!tree)
+        return mc_parse_failf("(.mc)", 0, "变量树未初始化");
     CCUINT32 def_count =
         ccmake_global_var.defines.size / (CCUINT32)sizeof(CCMakeDefine);
     for (CCUINT32 i = 0; i < def_count; i++)

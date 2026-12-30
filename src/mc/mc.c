@@ -21,6 +21,8 @@ CCBOOL parse_mc()
         );
         return CCFALSE;
     }
+    if (!ccmake_global_var.mc_path)
+        return mc_apply_defines(vars);
 
     CCMakeMCContext ctx;
     mc_context_init(&ctx);
