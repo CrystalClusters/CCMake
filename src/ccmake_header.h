@@ -18,9 +18,9 @@
 
 #include <string.h>
 
-#define CCMAKE_VER_MAJOR (CCUINT32)0
-#define CCMAKE_VER_MINOR (CCUINT32)0
-#define CCMAKE_VER_BUILD (CCUINT32)1
+#define CCMAKE_VER_MAJOR (CCUINT32)2
+#define CCMAKE_VER_MINOR (CCUINT32)1
+#define CCMAKE_VER_BUILD (CCUINT32)0
 
 // 平台名称（供 --version 输出使用）
 #ifdef CC_WINDOWS

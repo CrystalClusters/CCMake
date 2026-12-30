@@ -26,7 +26,7 @@ Linux 专用全平台一键交叉编译与发行归档脚本（纯 Bash + 便携
 示例:
   bash release.sh
   bash release.sh --verify-link
-  bash release.sh v2.0.1
+  bash release.sh v2.1.0
 EOF
 }
 
