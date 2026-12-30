@@ -37,6 +37,7 @@ void test_mk_builtin(void);
 void test_mk_semantic(void);
 void test_mk_runtime(void);
 void test_mk_program(void);
+void test_mk_pool(void);
 void test_mk_process(void);
 void test_mk_executor(void);
 

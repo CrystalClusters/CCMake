@@ -8,6 +8,7 @@
  */
 
 #include "mk_program.h"
+#include "mk_pool.h"
 #include "mk_semantic_internal.h"
 #include "mk_safe.h"
 
@@ -39,6 +40,29 @@ typedef struct mk_program_import {
     MKProgramModule *module;
 } MKProgramImport;
 
+typedef struct mk_program_pool_snapshot {
+    MKSemanticModule *semantic;
+    const MKRuntime *source_runtime;
+    MKRuntime *template_runtime;
+} MKProgramPoolSnapshot;
+
+typedef struct mk_program_pool_run {
+    CCDyn snapshots; /* MKProgramPoolSnapshot[] */
+} MKProgramPoolRun;
+
+typedef struct mk_program_worker_runtime {
+    MKSemanticModule *semantic;
+    MKRuntime *runtime;
+} MKProgramWorkerRuntime;
+
+typedef struct mk_program_worker_map {
+    MKProgramPoolRun *run;
+    MKPool *pool;
+    MKRuntimeOutputFn output_fn;
+    void *output_user;
+    CCDyn runtimes; /* MKProgramWorkerRuntime[] */
+} MKProgramWorkerMap;
+
 struct mk_program_module {
     char *path;
     MKAST *ast;
@@ -53,6 +77,7 @@ struct mk_program {
     CCVarTree *tree;
     MKConfig config;
     MKBuiltinRegistry *builtins;
+    MKPool *pool;
     MKDiagnostic *diagnostic;
     CCDyn modules;          /* MKProgramModule*[] */
     MKProgramModule *root;
@@ -800,6 +825,277 @@ Failed:
  * Configure 与跨模块运行时
  * ========================================================================== */
 
+static MKProgramPoolSnapshot *program_pool_find_snapshot(
+    MKProgramPoolRun *run, MKSemanticModule *semantic,
+    const MKRuntime *source
+)
+{
+    if (!run)
+        return NULL;
+    MKProgramPoolSnapshot *snapshots =
+        (MKProgramPoolSnapshot *)run->snapshots.array;
+    CCUINT32 count = run->snapshots.size /
+        (CCUINT32)sizeof(MKProgramPoolSnapshot);
+    for (CCUINT32 i = 0; i < count; i++)
+    {
+        if ((semantic && snapshots[i].semantic == semantic) ||
+            (source && snapshots[i].source_runtime == source))
+            return &snapshots[i];
+    }
+    return NULL;
+}
+
+static MKRuntime *program_worker_resolve_runtime(
+    MKRuntime *runtime, MKSemanticModule *semantic
+);
+
+static MKRuntime *program_worker_get_runtime(
+    MKProgramWorkerMap *map, MKProgramPoolSnapshot *snapshot
+)
+{
+    if (!map || !snapshot)
+        return NULL;
+    MKProgramWorkerRuntime *runtimes =
+        (MKProgramWorkerRuntime *)map->runtimes.array;
+    CCUINT32 count = map->runtimes.size /
+        (CCUINT32)sizeof(MKProgramWorkerRuntime);
+    for (CCUINT32 i = 0; i < count; i++)
+    {
+        if (runtimes[i].semantic == snapshot->semantic)
+            return runtimes[i].runtime;
+    }
+
+    MKRuntime *runtime = mk_runtime_clone_worker(
+        snapshot->template_runtime,
+        map->output_fn, map->output_user
+    );
+    if (!runtime)
+        return NULL;
+    mk_runtime_set_module_resolver(
+        runtime, program_worker_resolve_runtime, map
+    );
+    mk_runtime_set_pool(runtime, map->pool);
+
+    MKProgramWorkerRuntime entry;
+    memset(&entry, 0, sizeof(entry));
+    entry.semantic = snapshot->semantic;
+    entry.runtime = runtime;
+    if (!mk_dyn_push(
+            &map->runtimes, (CCUINT32)sizeof(MKProgramWorkerRuntime),
+            (CCINT32)sizeof(MKProgramWorkerRuntime), &entry
+        ))
+    {
+        mk_runtime_destroy(runtime);
+        return NULL;
+    }
+    return runtime;
+}
+
+static MKRuntime *program_worker_resolve_runtime(
+    MKRuntime *runtime, MKSemanticModule *semantic
+)
+{
+    MKProgramWorkerMap *map =
+        (MKProgramWorkerMap *)mk_runtime_get_resolver_user(runtime);
+    if (!map)
+        return NULL;
+    MKProgramPoolSnapshot *snapshot =
+        program_pool_find_snapshot(map->run, semantic, NULL);
+    return program_worker_get_runtime(map, snapshot);
+}
+
+static void program_pool_end(void *user, void *run_context)
+{
+    CC_UNUSED(user);
+    MKProgramPoolRun *run = (MKProgramPoolRun *)run_context;
+    if (!run)
+        return;
+    MKProgramPoolSnapshot *snapshots =
+        (MKProgramPoolSnapshot *)run->snapshots.array;
+    CCUINT32 count = run->snapshots.size /
+        (CCUINT32)sizeof(MKProgramPoolSnapshot);
+    for (CCUINT32 i = 0; i < count; i++)
+    {
+        if (snapshots[i].template_runtime)
+            mk_runtime_destroy(snapshots[i].template_runtime);
+    }
+    if (run->snapshots.array)
+        ccalloc(run->snapshots.array, 0, NULL);
+    ccalloc(run, 0, NULL);
+}
+
+static void *program_pool_begin(
+    void *user, MKPool *pool, CCUINT32 worker_count
+)
+{
+    CC_UNUSED(pool);
+    CC_UNUSED(worker_count);
+    MKProgram *program = (MKProgram *)user;
+    if (!program)
+        return NULL;
+    MKProgramPoolRun *run = ccalloc(
+        NULL, sizeof(MKProgramPoolRun), MK_PROGRAM_COMMENT
+    );
+    if (!run)
+        return NULL;
+    memset(run, 0, sizeof(*run));
+
+    MKProgramModule **modules =
+        (MKProgramModule **)program->modules.array;
+    CCUINT32 count = program->modules.size /
+        (CCUINT32)sizeof(MKProgramModule *);
+    for (CCUINT32 i = 0; i < count; i++)
+    {
+        MKProgramModule *module = modules[i];
+        if (!module || !module->semantic || !module->runtime)
+            continue;
+
+        MKRuntime *snapshot_runtime = mk_runtime_clone_worker(
+            module->runtime, NULL, NULL
+        );
+        if (!snapshot_runtime)
+            goto Failed;
+
+        MKProgramPoolSnapshot snapshot;
+        memset(&snapshot, 0, sizeof(snapshot));
+        snapshot.semantic = module->semantic;
+        snapshot.source_runtime = module->runtime;
+        snapshot.template_runtime = snapshot_runtime;
+        if (!mk_dyn_push(
+                &run->snapshots,
+                (CCUINT32)sizeof(MKProgramPoolSnapshot),
+                (CCINT32)sizeof(MKProgramPoolSnapshot), &snapshot
+            ))
+        {
+            mk_runtime_destroy(snapshot_runtime);
+            goto Failed;
+        }
+    }
+    return run;
+
+Failed:
+    program_pool_end(user, run);
+    return NULL;
+}
+
+static void *program_pool_create_worker(
+    void *run_context, MKPool *pool, CCUINT32 worker_index,
+    MKRuntimeOutputFn output_fn, void *output_user
+)
+{
+    CC_UNUSED(worker_index);
+    MKProgramWorkerMap *map = ccalloc(
+        NULL, sizeof(MKProgramWorkerMap), MK_PROGRAM_COMMENT
+    );
+    if (!map)
+        return NULL;
+    memset(map, 0, sizeof(*map));
+    map->run = (MKProgramPoolRun *)run_context;
+    map->pool = pool;
+    map->output_fn = output_fn;
+    map->output_user = output_user;
+    return map;
+}
+
+static CCBOOL program_pool_execute(
+    void *worker_context, const MKPoolTaskView *task
+)
+{
+    MKProgramWorkerMap *map = (MKProgramWorkerMap *)worker_context;
+    if (!map || !map->run || !task || !task->function)
+        return CCFALSE;
+
+    MKProgramWorkerRuntime *runtimes =
+        (MKProgramWorkerRuntime *)map->runtimes.array;
+    CCUINT32 count = map->runtimes.size /
+        (CCUINT32)sizeof(MKProgramWorkerRuntime);
+    for (CCUINT32 i = 0; i < count; i++)
+        mk_runtime_reset_worker(runtimes[i].runtime);
+
+    MKProgramPoolSnapshot *snapshot =
+        program_pool_find_snapshot(
+            map->run, NULL, task->target_runtime_template
+        );
+    if (!snapshot)
+        snapshot = program_pool_find_snapshot(
+            map->run, task->function->module, NULL
+        );
+    MKRuntime *runtime = program_worker_get_runtime(map, snapshot);
+    if (!runtime)
+        return CCFALSE;
+
+    MKValue value;
+    mk_value_init(&value);
+    CCBOOL ok = mk_runtime_call_function(
+        runtime, task->function, task->args, task->argc, &value
+    );
+
+    CCBOOL failed = mk_runtime_failed(runtime);
+    runtimes = (MKProgramWorkerRuntime *)map->runtimes.array;
+    count = map->runtimes.size /
+        (CCUINT32)sizeof(MKProgramWorkerRuntime);
+    for (CCUINT32 i = 0; i < count; i++)
+    {
+        if (mk_runtime_failed(runtimes[i].runtime))
+            failed = CCTRUE;
+    }
+
+    CCBOOL result = CCFALSE;
+    if (task->function->return_type.kind == MK_VALUE_BOOL)
+    {
+        if (ok && !failed && value.type == MK_VALUE_BOOL)
+            result = value.as.boolean;
+    }
+    else
+    {
+        result = ok && !failed ? CCTRUE : CCFALSE;
+    }
+    mk_value_clear(&value);
+    return result;
+}
+
+static const MKDiagnostic *program_pool_get_diagnostic(
+    void *worker_context
+)
+{
+    MKProgramWorkerMap *map =
+        (MKProgramWorkerMap *)worker_context;
+    if (!map)
+        return NULL;
+    const MKProgramWorkerRuntime *runtimes =
+        (const MKProgramWorkerRuntime *)map->runtimes.array;
+    CCUINT32 count = map->runtimes.size /
+        (CCUINT32)sizeof(MKProgramWorkerRuntime);
+    for (CCUINT32 i = 0; i < count; i++)
+    {
+        const MKDiagnostic *diagnostic =
+            mk_runtime_get_diagnostic(runtimes[i].runtime);
+        if (diagnostic && mk_diagnostic_has(diagnostic))
+            return diagnostic;
+    }
+    return NULL;
+}
+
+static void program_pool_destroy_worker(void *worker_context)
+{
+    MKProgramWorkerMap *map =
+        (MKProgramWorkerMap *)worker_context;
+    if (!map)
+        return;
+    MKProgramWorkerRuntime *runtimes =
+        (MKProgramWorkerRuntime *)map->runtimes.array;
+    CCUINT32 count = map->runtimes.size /
+        (CCUINT32)sizeof(MKProgramWorkerRuntime);
+    for (CCUINT32 i = 0; i < count; i++)
+    {
+        if (runtimes[i].runtime)
+            mk_runtime_destroy(runtimes[i].runtime);
+    }
+    if (map->runtimes.array)
+        ccalloc(map->runtimes.array, 0, NULL);
+    ccalloc(map, 0, NULL);
+}
+
 static MKRuntime *program_resolve_runtime(
     MKRuntime *runtime, MKSemanticModule *semantic
 )
@@ -892,6 +1188,7 @@ CCBOOL mk_program_configure(MKProgram *program)
                 module->runtime, &program->policy
             );
         }
+        mk_runtime_set_pool(module->runtime, program->pool);
     }
 
     if (!program_init_module_globals(program, program->root))
@@ -1020,6 +1317,22 @@ MKProgram *mk_program_create(
         mk_program_destroy(program);
         return NULL;
     }
+    program->pool = mk_pool_create();
+    if (!program->pool)
+    {
+        mk_program_destroy(program);
+        return NULL;
+    }
+    MKPoolRunHooks hooks;
+    memset(&hooks, 0, sizeof(hooks));
+    hooks.user = program;
+    hooks.begin = program_pool_begin;
+    hooks.create_worker = program_pool_create_worker;
+    hooks.execute = program_pool_execute;
+    hooks.get_diagnostic = program_pool_get_diagnostic;
+    hooks.destroy_worker = program_pool_destroy_worker;
+    hooks.end = program_pool_end;
+    mk_pool_set_hooks(program->pool, &hooks);
     return program;
 }
 
@@ -1050,6 +1363,8 @@ void mk_program_destroy(MKProgram *program)
     }
     if (program->modules.array)
         ccalloc(program->modules.array, 0, NULL);
+    if (program->pool)
+        mk_pool_destroy(program->pool);
     if (program->builtins)
         mk_builtin_registry_destroy(program->builtins);
     if (program->work_dir)

@@ -46,6 +46,7 @@ typedef struct mk_node_semantics {
     MKType type;
     const MKFunctionInfo *function;
     const MKBuiltinSpec *builtin;
+    const MKFunctionInfo *pool_function;
     CCBOOL noreturn;
 } MKNodeSemantics;
 

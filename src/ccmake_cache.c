@@ -13,6 +13,7 @@
 #include <ccfiles.h>
 #include <cchost.h>
 #include <ccpath.h>
+#include <ccthread.h>
 
 #include <string.h>
 
@@ -51,6 +52,7 @@ typedef enum ccmake_cache_file_state {
 static struct {
     CCBOOL enabled;
     CCBOOL explicit_dirty;
+    CCLock lock;
     char *work_dir;
     char *dir;
     char *state_path;
@@ -577,11 +579,17 @@ static CCBOOL cache_command_digest(
 CCBOOL ccmake_cache_init(const char *work_dir)
 {
     ccmake_cache_shutdown();
+    g_cache.lock = cc_create_lock();
+    if (!g_cache.lock)
+        return CCFALSE;
     char *base = ccpath_resolve(
         work_dir && work_dir[0] ? work_dir : ".", NULL
     );
     if (!base)
+    {
+        ccmake_cache_shutdown();
         return CCFALSE;
+    }
     g_cache.work_dir = base;
     g_cache.dir = ccpath_join(base, ".ccmake_cache");
     g_cache.state_path = g_cache.dir
@@ -604,12 +612,17 @@ CCBOOL ccmake_cache_init(const char *work_dir)
     }
     ccalloc(local_dir, 0, NULL);
     g_cache.enabled = CCTRUE;
+    cc_lock(g_cache.lock);
     cache_load();
+    cc_unlock(g_cache.lock);
     return CCTRUE;
 }
 
 void ccmake_cache_shutdown(void)
 {
+    CCLock lock = g_cache.lock;
+    if (lock)
+        cc_lock(lock);
     CCMakeCacheEntry *items =
         (CCMakeCacheEntry *)g_cache.entries.array;
     CCUINT32 count = g_cache.entries.size /
@@ -625,6 +638,11 @@ void ccmake_cache_shutdown(void)
     if (g_cache.state_path)
         ccalloc(g_cache.state_path, 0, NULL);
     memset(&g_cache, 0, sizeof(g_cache));
+    if (lock)
+    {
+        cc_unlock(lock);
+        (void)cc_destroy_lock(lock);
+    }
 }
 
 CCBOOL ccmake_cache_available(void)
@@ -654,6 +672,8 @@ CCBOOL ccmake_cache_check(
         return CCFALSE;
     }
 
+    CCBOOL ok = CCTRUE;
+    cc_lock(g_cache.lock);
     CCMakeCacheEntry *entry = cache_find(
         CCMAKE_CACHE_RECORD_FILE, absolute
     );
@@ -664,24 +684,31 @@ CCBOOL ccmake_cache_check(
                 mtime_ns, size, &digest, CCFALSE
             ))
         {
-            ccalloc(absolute, 0, NULL);
-            return CCFALSE;
+            ok = CCFALSE;
         }
-        *changed = CCTRUE;
-        return CCTRUE;
+        else
+        {
+            absolute = NULL;
+            *changed = CCTRUE;
+        }
     }
-    ccalloc(absolute, 0, NULL);
-    if (entry->mtime_ns != mtime_ns || entry->size != size)
-        *changed = CCTRUE;
     else
-        *changed = memcmp(
-            entry->digest.bytes, digest.bytes,
-            CC_MD5_DIGEST_SIZE
-        ) != 0 ? CCTRUE : CCFALSE;
-    entry->mtime_ns = mtime_ns;
-    entry->size = size;
-    entry->digest = digest;
-    return CCTRUE;
+    {
+        if (entry->mtime_ns != mtime_ns || entry->size != size)
+            *changed = CCTRUE;
+        else
+            *changed = memcmp(
+                entry->digest.bytes, digest.bytes,
+                CC_MD5_DIGEST_SIZE
+            ) != 0 ? CCTRUE : CCFALSE;
+        entry->mtime_ns = mtime_ns;
+        entry->size = size;
+        entry->digest = digest;
+    }
+    cc_unlock(g_cache.lock);
+    if (absolute)
+        ccalloc(absolute, 0, NULL);
+    return ok;
 }
 
 CCBOOL ccmake_cache_command_changed(
@@ -702,15 +729,18 @@ CCBOOL ccmake_cache_command_changed(
     {
         return CCFALSE;
     }
+    cc_lock(g_cache.lock);
     CCMakeCacheEntry *entry = cache_find(
         CCMAKE_CACHE_RECORD_COMMAND, key
     );
-    if (!entry)
-        return CCTRUE;
-    *changed = memcmp(
-        entry->digest.bytes, digest.bytes,
-        CC_MD5_DIGEST_SIZE
-    ) != 0 ? CCTRUE : CCFALSE;
+    if (entry)
+    {
+        *changed = memcmp(
+            entry->digest.bytes, digest.bytes,
+            CC_MD5_DIGEST_SIZE
+        ) != 0 ? CCTRUE : CCFALSE;
+    }
+    cc_unlock(g_cache.lock);
     return CCTRUE;
 }
 
@@ -728,6 +758,16 @@ CCBOOL ccmake_cache_command_save(
     {
         return CCFALSE;
     }
+    CCUINT64 key_len = (CCUINT64)strlen(key);
+    char *owned_key = ccalloc(
+        NULL, key_len + 1, CCMAKE_CACHE_COMMENT
+    );
+    if (!owned_key)
+        return CCFALSE;
+    memcpy(owned_key, key, (size_t)key_len + 1);
+
+    CCBOOL ok = CCTRUE;
+    cc_lock(g_cache.lock);
     CCMakeCacheEntry *existing = cache_find(
         CCMAKE_CACHE_RECORD_COMMAND, key
     );
@@ -736,26 +776,23 @@ CCBOOL ccmake_cache_command_save(
         existing->digest = digest;
         existing->persisted = CCTRUE;
         g_cache.explicit_dirty = CCTRUE;
-        return CCTRUE;
     }
-
-    CCUINT64 key_len = (CCUINT64)strlen(key);
-    char *owned_key = ccalloc(
-        NULL, key_len + 1, CCMAKE_CACHE_COMMENT
-    );
-    if (!owned_key)
-        return CCFALSE;
-    memcpy(owned_key, key, key_len + 1);
-    if (!cache_upsert_owned(
+    else if (cache_upsert_owned(
             CCMAKE_CACHE_RECORD_COMMAND, owned_key,
             0, 0, &digest, CCTRUE
         ))
     {
-        ccalloc(owned_key, 0, NULL);
-        return CCFALSE;
+        owned_key = NULL;
+        g_cache.explicit_dirty = CCTRUE;
     }
-    g_cache.explicit_dirty = CCTRUE;
-    return CCTRUE;
+    else
+    {
+        ok = CCFALSE;
+    }
+    cc_unlock(g_cache.lock);
+    if (owned_key)
+        ccalloc(owned_key, 0, NULL);
+    return ok;
 }
 
 CCBOOL ccmake_cache_file_changed(
@@ -773,14 +810,19 @@ CCBOOL ccmake_cache_file_changed(
     char *absolute = ccpath_resolve(path, g_cache.work_dir);
     if (!absolute)
         return CCFALSE;
+    cc_lock(g_cache.lock);
     CCMakeCacheEntry *entry = cache_find(
         CCMAKE_CACHE_RECORD_FILE, absolute
     );
     if (!entry)
     {
+        cc_unlock(g_cache.lock);
         ccalloc(absolute, 0, NULL);
         return CCTRUE;
     }
+    CCUINT64 entry_size = entry->size;
+    CCMd5Digest entry_digest = entry->digest;
+    cc_unlock(g_cache.lock);
 
     char *local = cc_utf8_to_local(
         absolute, CC_LOCAL_SYSTEM
@@ -798,7 +840,7 @@ CCBOOL ccmake_cache_file_changed(
         ccalloc(absolute, 0, NULL);
         return CCTRUE;
     }
-    if (entry->size != stat.size)
+    if (entry_size != stat.size)
     {
         ccalloc(local, 0, NULL);
         ccalloc(absolute, 0, NULL);
@@ -812,7 +854,7 @@ CCBOOL ccmake_cache_file_changed(
     if (!hashed)
         return CCFALSE;
     *changed = memcmp(
-        entry->digest.bytes, digest.bytes,
+        entry_digest.bytes, digest.bytes,
         CC_MD5_DIGEST_SIZE
     ) != 0 ? CCTRUE : CCFALSE;
     return CCTRUE;
@@ -835,16 +877,20 @@ CCBOOL ccmake_cache_file_save(const char *path)
         ccalloc(absolute, 0, NULL);
         return CCFALSE;
     }
-    if (!cache_upsert_owned(
-            CCMAKE_CACHE_RECORD_FILE, absolute,
-            stat.mtime_ns, stat.size, &digest, CCTRUE
-        ))
+    cc_lock(g_cache.lock);
+    CCBOOL ok = cache_upsert_owned(
+        CCMAKE_CACHE_RECORD_FILE, absolute,
+        stat.mtime_ns, stat.size, &digest, CCTRUE
+    );
+    if (ok)
     {
-        ccalloc(absolute, 0, NULL);
-        return CCFALSE;
+        absolute = NULL;
+        g_cache.explicit_dirty = CCTRUE;
     }
-    g_cache.explicit_dirty = CCTRUE;
-    return CCTRUE;
+    cc_unlock(g_cache.lock);
+    if (absolute)
+        ccalloc(absolute, 0, NULL);
+    return ok;
 }
 
 static CCBOOL cache_write(CCBOOL explicit_only)
@@ -979,8 +1025,12 @@ CCBOOL ccmake_cache_commit(void)
 {
     if (!g_cache.enabled)
         return CCFALSE;
+    cc_lock(g_cache.lock);
     if (!cache_write(CCFALSE))
+    {
+        cc_unlock(g_cache.lock);
         return CCFALSE;
+    }
     CCMakeCacheEntry *items =
         (CCMakeCacheEntry *)g_cache.entries.array;
     CCUINT32 count = g_cache.entries.size /
@@ -988,6 +1038,7 @@ CCBOOL ccmake_cache_commit(void)
     for (CCUINT32 i = 0; i < count; i++)
         items[i].persisted = CCTRUE;
     g_cache.explicit_dirty = CCFALSE;
+    cc_unlock(g_cache.lock);
     return CCTRUE;
 }
 
@@ -995,10 +1046,18 @@ CCBOOL ccmake_cache_commit_explicit(void)
 {
     if (!g_cache.enabled)
         return CCFALSE;
+    cc_lock(g_cache.lock);
     if (!g_cache.explicit_dirty)
+    {
+        cc_unlock(g_cache.lock);
         return CCTRUE;
+    }
     if (!cache_write(CCTRUE))
+    {
+        cc_unlock(g_cache.lock);
         return CCFALSE;
+    }
     g_cache.explicit_dirty = CCFALSE;
+    cc_unlock(g_cache.lock);
     return CCTRUE;
 }

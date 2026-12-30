@@ -801,6 +801,7 @@ typedef struct mk_sem_expr_frame {
     MKBinaryOp op;
     const MKFunctionInfo *function;
     const MKBuiltinSpec *builtin;
+    const MKFunctionInfo *pool_function;
     CCUINT32 formal_count;
 } MKSemExprFrame;
 
@@ -893,6 +894,8 @@ static CCBOOL sem_expr_call_next(
         {
             frame->out = frame->builtin->return_type;
             module->nodes[frame->id].builtin = frame->builtin;
+            module->nodes[frame->id].pool_function =
+                frame->pool_function;
             if (frame->builtin->flags & MK_BUILTIN_NORETURN)
                 module->nodes[frame->id].noreturn = CCTRUE;
         }
@@ -902,7 +905,12 @@ static CCBOOL sem_expr_call_next(
     MKASTNodeId arg = sem_child(module, frame->id, frame->index);
     MKType formal;
     const MKType *expected = NULL;
-    if (frame->function)
+    if (frame->pool_function)
+    {
+        formal = frame->pool_function->params[frame->index - 1];
+        expected = &formal;
+    }
+    else if (frame->function)
     {
         formal = frame->function->params[frame->index];
         expected = &formal;
@@ -963,6 +971,70 @@ static CCBOOL sem_expr_begin_call(
             module, frame->id,
             "内建函数调用参数数量错误：%s", spec->signature
         );
+    if (name_len == 8 && memcmp(name, "pool_add", 8) == 0 &&
+        strcmp(spec->name, "pool_add") == 0)
+    {
+        MKASTNodeId target_id = sem_child(module, frame->id, 0);
+        const MKASTNode *target_node = sem_node(module, target_id);
+        if (!target_node || target_node->kind != MK_AST_IDENT)
+            return sem_error(
+                module, frame->id,
+                "pool_add 的第一个实参必须是函数标识符"
+            );
+
+        const char *target_name = NULL;
+        CCUINT32 target_len = 0;
+        if (!sem_string(
+                module, target_node->as.ident.name,
+                &target_name, &target_len
+            ))
+            return sem_error(
+                module, target_id, "pool_add 目标函数名无效"
+            );
+
+        const MKSymbol *target_symbol = scope_find(
+            frame->scope, target_name, target_len
+        );
+        if (!target_symbol)
+        {
+            if (mk_builtin_find(
+                    module->builtins, target_name, target_len
+                ))
+                return sem_error(
+                    module, target_id,
+                    "pool_add 不能接收内建函数：%.*s",
+                    (int)target_len, target_name
+                );
+            return sem_error(
+                module, target_id,
+                "pool_add 的目标函数未定义：%.*s",
+                (int)target_len, target_name
+            );
+        }
+        if (target_symbol->kind == MK_SYMBOL_VAR)
+            return sem_error(
+                module, target_id,
+                "pool_add 的目标不能是变量：%.*s",
+                (int)target_len, target_name
+            );
+        const MKFunctionInfo *target_function =
+            target_symbol->function;
+        if (!target_function)
+            return sem_error(module, target_id, "函数符号损坏");
+        if (frame->count - 1 != target_function->param_count)
+            return sem_error(
+                module, frame->id,
+                "pool_add 目标函数 %.*s 需要 %u 个参数，实际 %u",
+                (int)target_len, target_name,
+                target_function->param_count, frame->count - 1
+            );
+        frame->builtin = spec;
+        frame->pool_function = target_function;
+        frame->formal_count = target_function->param_count;
+        frame->index = 1;
+        frame->stage = MK_SEM_EXPR_CALL_ARG;
+        return CCTRUE;
+    }
     frame->builtin = spec;
     frame->formal_count =
         (spec->flags & MK_BUILTIN_VARIADIC)
@@ -1190,11 +1262,15 @@ static CCBOOL sem_expr_step_start(
         frame->stage = MK_SEM_EXPR_CALL_ARG;
         if (!sem_expr_begin_call(module, frame, node))
             return CCFALSE;
+        CCUINT32 frame_index = frames->size /
+            (CCUINT32)sizeof(MKSemExprFrame) - 1;
         if (!sem_expr_call_next(module, frame, frames))
             return CCFALSE;
-        if (frame->index >= frame->count)
+        MKSemExprFrame *call_frame =
+            &((MKSemExprFrame *)frames->array)[frame_index];
+        if (call_frame->index >= call_frame->count)
         {
-            *out = frame->out;
+            *out = call_frame->out;
             *done = CCTRUE;
         }
         else
@@ -1314,7 +1390,16 @@ case MK_SEM_EXPR_BINARY:
 case MK_SEM_EXPR_CALL:
 {
     MKASTNodeId arg = sem_child(module, frame->id, frame->index);
-    if (frame->function)
+    if (frame->pool_function)
+    {
+        if (!sem_type_expect(
+                module, arg, input,
+                &frame->pool_function->params[frame->index - 1],
+                "线程池任务实参"
+            ))
+            return CCFALSE;
+    }
+    else if (frame->function)
     {
         if (!sem_type_expect(
                 module, arg, input, &frame->function->params[frame->index],
@@ -1356,6 +1441,8 @@ case MK_SEM_EXPR_CALL:
         {
             *out = frame->builtin->return_type;
             module->nodes[frame->id].builtin = frame->builtin;
+            module->nodes[frame->id].pool_function =
+                frame->pool_function;
             if (frame->builtin->flags & MK_BUILTIN_NORETURN)
                 module->nodes[frame->id].noreturn = CCTRUE;
         }
@@ -2390,6 +2477,15 @@ const MKBuiltinSpec *mk_semantic_node_builtin(
     if (!module || !module->nodes || node >= module->node_count)
         return NULL;
     return module->nodes[node].builtin;
+}
+
+const MKFunctionInfo *mk_semantic_node_pool_function(
+    const MKSemanticModule *module, MKASTNodeId node
+)
+{
+    if (!module || !module->nodes || node >= module->node_count)
+        return NULL;
+    return module->nodes[node].pool_function;
 }
 
 CCBOOL mk_semantic_node_is_noreturn(

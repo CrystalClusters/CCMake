@@ -16,6 +16,12 @@
 #include "mk_semantic.h"
 
 typedef struct mk_runtime MKRuntime;
+typedef struct mk_pool MKPool;
+
+typedef CCBOOL (*MKRuntimeOutputFn)(
+    void *user, const char *text,
+    const char *color, CCBOOL is_utf8
+);
 
 /* 跨模块函数调用时由 Program 提供 module -> runtime 映射 */
 typedef MKRuntime *(*MKRuntimeModuleResolver)(
@@ -43,6 +49,22 @@ void mk_runtime_set_module_resolver(
     MKRuntimeModuleResolver resolver, void *user
 );
 void *mk_runtime_get_resolver_user(const MKRuntime *runtime);
+void mk_runtime_set_pool(MKRuntime *runtime, MKPool *pool);
+MKPool *mk_runtime_get_pool(const MKRuntime *runtime);
+CCBOOL mk_runtime_is_worker(const MKRuntime *runtime);
+CCBOOL mk_runtime_has_output_sink(const MKRuntime *runtime);
+CCBOOL mk_runtime_append_output(
+    MKRuntime *runtime, const char *text,
+    const char *color, CCBOOL is_utf8
+);
+MKRuntime *mk_runtime_clone_worker(
+    const MKRuntime *source,
+    MKRuntimeOutputFn output_fn, void *output_user
+);
+void mk_runtime_reset_worker(MKRuntime *runtime);
+const MKDiagnostic *mk_runtime_get_diagnostic(
+    const MKRuntime *runtime
+);
 /* Program 注入工作目录，供 find_files 等只读内建解析相对路径 */
 void mk_runtime_set_work_dir(MKRuntime *runtime, const char *work_dir);
 const char *mk_runtime_get_work_dir(const MKRuntime *runtime);

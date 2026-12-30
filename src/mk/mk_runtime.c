@@ -8,6 +8,7 @@
  */
 
 #include "mk_runtime.h"
+#include "mk_pool.h"
 #include "mk_semantic_internal.h"
 #include "mk_safe.h"
 #include "mk_exec_stack.h"
@@ -84,10 +85,16 @@ struct mk_runtime {
     MKConfig *config;
     MKBuiltinRegistry *builtins;
     MKDiagnostic *diagnostic;
+    MKDiagnostic owned_diagnostic;
+    CCBOOL owns_diagnostic;
     MKEnv *module_env;
     CCDyn globals;
     MKRuntimeModuleResolver module_resolver;
     void *resolver_user;
+    MKPool *pool;
+    CCBOOL is_worker;
+    MKRuntimeOutputFn output_fn;
+    void *output_user;
     const char *work_dir;
     MKExecutionPolicy policy;
     CCUINT64 steps;
@@ -249,8 +256,51 @@ static void env_destroy(MKEnv *env)
     ccalloc(env, 0, NULL);
 }
 
+static MKEnv *env_clone(const MKEnv *source)
+{
+    MKEnv *copy = env_create(NULL);
+    if (!copy)
+        return NULL;
+    if (!source)
+        return copy;
+
+    const MKEnvVar *vars = (const MKEnvVar *)source->vars.array;
+    CCUINT32 count = source->vars.size /
+        (CCUINT32)sizeof(MKEnvVar);
+    for (CCUINT32 i = 0; i < count; i++)
+    {
+        MKEnvVar item;
+        memset(&item, 0, sizeof(item));
+        mk_string_init(&item.name);
+        mk_value_init(&item.value);
+        if (!mk_string_set(
+                &item.name, vars[i].name.data, vars[i].name.len
+            ) ||
+            !mk_value_copy(&item.value, &vars[i].value))
+        {
+            mk_string_clear(&item.name);
+            mk_value_clear(&item.value);
+            env_destroy(copy);
+            return NULL;
+        }
+        item.is_const = vars[i].is_const;
+        if (!mk_dyn_push(
+                &copy->vars, (CCUINT32)sizeof(MKEnvVar),
+                (CCINT32)sizeof(MKEnvVar), &item
+            ))
+        {
+            mk_string_clear(&item.name);
+            mk_value_clear(&item.value);
+            env_destroy(copy);
+            return NULL;
+        }
+    }
+    return copy;
+}
+
 static MKEnvVar *env_slot(
-    MKEnv *env, const char *name, CCUINT32 len
+    MKEnv *env, const char *name, CCUINT32 len,
+    MKEnv **owner
 )
 {
     for (MKEnv *current = env; current; current = current->parent)
@@ -263,7 +313,11 @@ static MKEnvVar *env_slot(
             MKEnvVar *var = &vars[i];
             if (var->name.len == len &&
                 (len == 0 || memcmp(var->name.data, name, len) == 0))
+            {
+                if (owner)
+                    *owner = current;
                 return var;
+            }
         }
     }
     return NULL;
@@ -474,7 +528,7 @@ static CCBOOL rt_eval_ident(
     if (!name)
         return rt_error(runtime, id, "变量名无效");
 
-    MKEnvVar *slot = env_slot(env, name, name_len);
+    MKEnvVar *slot = env_slot(env, name, name_len, NULL);
     if (!slot)
         return rt_error(runtime, id, "未定义的变量：%.*s", (int)name_len, name);
     if (!mk_value_copy(out, &slot->value))
@@ -751,6 +805,7 @@ typedef struct mk_rt_expr_frame {
     CCUINT32 argc;
     const MKFunctionInfo *function;
     const MKBuiltinSpec *builtin;
+    const MKFunctionInfo *pool_function;
 } MKRtExprFrame;
 
 static MKRtExprFrame *rt_expr_top(CCDyn *frames)
@@ -824,6 +879,41 @@ static CCBOOL rt_expr_list_next(
     return rt_expr_push(runtime, frames, item, frame->env);
 }
 
+static CCBOOL rt_pool_add_call(
+    MKRuntime *runtime, MKASTNodeId id,
+    const MKFunctionInfo *function,
+    MKValue *args, CCUINT32 argc
+)
+{
+    if (!function)
+        return rt_error(runtime, id, "线程池目标函数缺失");
+    if (runtime->is_worker)
+        return rt_error(
+            runtime, id,
+            "并发任务内不允许嵌套调用线程池"
+        );
+    MKPool *pool = mk_runtime_get_pool(runtime);
+    if (!pool)
+        return rt_error(runtime, id, "线程池未启用");
+
+    const MKRuntime *target_runtime = runtime;
+    if (function->module != runtime->semantic &&
+        runtime->module_resolver)
+    {
+        MKRuntime *resolved = runtime->module_resolver(
+            runtime, function->module
+        );
+        if (resolved)
+            target_runtime = resolved;
+    }
+    if (!mk_pool_add(
+            pool, runtime->semantic, target_runtime,
+            function, args, argc
+        ))
+        return rt_error(runtime, id, "线程池任务入队失败");
+    return CCTRUE;
+}
+
 static CCBOOL rt_invoke_call(
     MKRuntime *runtime, MKASTNodeId id,
     const MKFunctionInfo *function, const MKBuiltinSpec *spec,
@@ -882,7 +972,9 @@ static CCBOOL rt_expr_call_next(
 {
     if (frame->index >= frame->argc)
         return CCTRUE;
-    MKASTNodeId arg = rt_child(runtime, frame->id, frame->index);
+    CCUINT32 arg_index = frame->pool_function
+        ? frame->index + 1 : frame->index;
+    MKASTNodeId arg = rt_child(runtime, frame->id, arg_index);
     if (arg == MK_AST_NODE_NIL)
         return rt_error(runtime, frame->id, "调用实参缺失");
     return rt_expr_push(runtime, frames, arg, frame->env);
@@ -1024,10 +1116,11 @@ static CCBOOL rt_expr_step_start(
         frame->kind = MK_RT_EXPR_CALL;
         frame->index = 0;
         frame->argc = 0;
+        CCUINT32 total_argc = 0;
         for (MKASTNodeId child = node->first_child;
              child != MK_AST_NODE_NIL;)
         {
-            frame->argc++;
+            total_argc++;
             const MKASTNode *child_node =
                 mk_ast_node(runtime->semantic->ast, child);
             child = child_node
@@ -1039,6 +1132,26 @@ static CCBOOL rt_expr_step_start(
         frame->builtin = mk_semantic_node_builtin(
             runtime->semantic, frame->id
         );
+        frame->pool_function = mk_semantic_node_pool_function(
+            runtime->semantic, frame->id
+        );
+        if (frame->pool_function)
+        {
+            if (runtime->is_worker)
+                return rt_error(
+                    runtime, frame->id,
+                    "并发任务内不允许嵌套调用线程池"
+                );
+            if (!mk_runtime_get_pool(runtime))
+                return rt_error(
+                    runtime, frame->id, "线程池未启用"
+                );
+            frame->argc = total_argc > 0 ? total_argc - 1 : 0;
+        }
+        else
+        {
+            frame->argc = total_argc;
+        }
         if (!frame->function && !frame->builtin)
             return rt_error(
                 runtime, frame->id, "调用未完成语义绑定"
@@ -1057,6 +1170,20 @@ static CCBOOL rt_expr_step_start(
             if (!rt_expr_call_next(runtime, frame, frames))
                 return CCFALSE;
             *done = CCFALSE;
+            return CCTRUE;
+        }
+        if (frame->pool_function)
+        {
+            if (!rt_pool_add_call(
+                    runtime, frame->id, frame->pool_function,
+                    NULL, 0
+                ))
+                return CCFALSE;
+            if (!mk_value_set_void(out))
+                return rt_error(
+                    runtime, frame->id, "返回值初始化失败"
+                );
+            *done = CCTRUE;
             return CCTRUE;
         }
         if (!rt_invoke_call(
@@ -1246,27 +1373,45 @@ case MK_RT_EXPR_INDEX:
     }
 
 case MK_RT_EXPR_CALL:
-    frame->args[frame->index] = *input;
-    mk_value_init(input);
-    frame->index++;
-    if (frame->index < frame->argc)
+    if (frame->argc > 0)
     {
-        if (!rt_expr_call_next(runtime, frame, frames))
-            return CCFALSE;
-        *done = CCFALSE;
-        return CCTRUE;
+        frame->args[frame->index] = *input;
+        mk_value_init(input);
+        frame->index++;
+        if (frame->index < frame->argc)
+        {
+            if (!rt_expr_call_next(runtime, frame, frames))
+                return CCFALSE;
+            *done = CCFALSE;
+            return CCTRUE;
+        }
     }
 
-    if (!rt_invoke_call(
+    CCBOOL ok = CCFALSE;
+    if (frame->pool_function)
+    {
+        ok = rt_pool_add_call(
+            runtime, frame->id, frame->pool_function,
+            frame->args, frame->argc
+        );
+        if (ok)
+            ok = mk_value_set_void(out);
+    }
+    else
+    {
+        ok = rt_invoke_call(
             runtime, frame->id, frame->function,
             frame->builtin, frame->args, frame->argc, out
-        ))
-        return CCFALSE;
+        );
+    }
     for (CCUINT32 i = 0; i < frame->argc; i++)
         mk_value_clear(&frame->args[i]);
-    ccalloc(frame->args, 0, NULL);
+    if (frame->args)
+        ccalloc(frame->args, 0, NULL);
     frame->args = NULL;
     frame->argc = 0;
+    if (!ok)
+        return CCFALSE;
     *done = CCTRUE;
     return CCTRUE;
 
@@ -1483,11 +1628,20 @@ static CCBOOL rt_assign_apply(
         mk_value_clear(value);
         return rt_error(runtime, id, "变量名无效");
     }
-    MKEnvVar *slot = env_slot(env, name, name_len);
+    MKEnv *owner = NULL;
+    MKEnvVar *slot = env_slot(env, name, name_len, &owner);
     if (!slot)
     {
         mk_value_clear(value);
         return rt_error(runtime, id, "未定义的变量：%.*s", (int)name_len, name);
+    }
+    if (runtime->is_worker && owner == runtime->module_env)
+    {
+        mk_value_clear(value);
+        return rt_error(
+            runtime, id,
+            "并发任务内不允许修改模块全局变量"
+        );
     }
     if (slot->is_const)
     {
@@ -1665,6 +1819,7 @@ typedef struct mk_expr_insn {
     MKBinaryOp binary;
     const MKFunctionInfo *function;
     const MKBuiltinSpec *builtin;
+    const MKFunctionInfo *pool_function;
     CCUINT32 argc;
 } MKExprInsn;
 
@@ -1729,8 +1884,31 @@ static CCBOOL rt_compile_expr(
 
     if (node->kind == MK_AST_CALL)
     {
+        const MKFunctionInfo *pool_function =
+            mk_semantic_node_pool_function(
+                runtime->semantic, id
+            );
+        if (pool_function)
+        {
+            if (runtime->is_worker)
+                return rt_error(
+                    runtime, id,
+                    "并发任务内不允许嵌套调用线程池"
+                );
+            if (!mk_runtime_get_pool(runtime))
+                return rt_error(runtime, id, "线程池未启用");
+        }
+
         CCUINT32 argc = 0;
-        for (MKASTNodeId arg = node->first_child;
+        MKASTNodeId first_arg = node->first_child;
+        if (pool_function && first_arg != MK_AST_NODE_NIL)
+        {
+            const MKASTNode *target_node =
+                mk_ast_node(runtime->semantic->ast, first_arg);
+            first_arg = target_node
+                ? target_node->next_sibling : MK_AST_NODE_NIL;
+        }
+        for (MKASTNodeId arg = first_arg;
              arg != MK_AST_NODE_NIL;)
         {
             argc++;
@@ -1752,6 +1930,7 @@ static CCBOOL rt_compile_expr(
         insn.builtin = mk_semantic_node_builtin(
             runtime->semantic, id
         );
+        insn.pool_function = pool_function;
         if (!insn.function && !insn.builtin)
             return rt_error(runtime, id, "调用未完成语义绑定");
         return mk_dyn_push(
@@ -1975,10 +2154,23 @@ static CCBOOL rt_expr_program_call(
 
     MKValue result;
     mk_value_init(&result);
-    CCBOOL ok = rt_invoke_call(
-        runtime, insn->id, NULL, insn->builtin,
-        args, insn->argc, &result
-    );
+    CCBOOL ok = CCFALSE;
+    if (insn->pool_function)
+    {
+        ok = rt_pool_add_call(
+            runtime, insn->id, insn->pool_function,
+            args, insn->argc
+        );
+        if (ok)
+            ok = mk_value_set_void(&result);
+    }
+    else
+    {
+        ok = rt_invoke_call(
+            runtime, insn->id, NULL, insn->builtin,
+            args, insn->argc, &result
+        );
+    }
     rt_call_args_clear(args, insn->argc);
     if (!ok)
     {
@@ -2721,7 +2913,7 @@ static MKScriptStatus rt_script_for_next(MKScript *script)
         return MK_SCRIPT_ERROR;
     }
     MKEnvVar *slot = env_slot(
-        frame->loop_env, frame->name, frame->name_len
+        frame->loop_env, frame->name, frame->name_len, NULL
     );
     if (!slot)
     {
@@ -3579,6 +3771,59 @@ void *mk_runtime_get_resolver_user(const MKRuntime *runtime)
     return runtime ? runtime->resolver_user : NULL;
 }
 
+void mk_runtime_set_pool(MKRuntime *runtime, MKPool *pool)
+{
+    if (runtime)
+        runtime->pool = pool;
+}
+
+MKPool *mk_runtime_get_pool(const MKRuntime *runtime)
+{
+    return runtime ? runtime->pool : NULL;
+}
+
+CCBOOL mk_runtime_is_worker(const MKRuntime *runtime)
+{
+    return (runtime && runtime->is_worker) ? CCTRUE : CCFALSE;
+}
+
+CCBOOL mk_runtime_has_output_sink(const MKRuntime *runtime)
+{
+    return (runtime && runtime->output_fn) ? CCTRUE : CCFALSE;
+}
+
+CCBOOL mk_runtime_append_output(
+    MKRuntime *runtime, const char *text,
+    const char *color, CCBOOL is_utf8
+)
+{
+    if (!runtime || !runtime->output_fn || !text)
+        return CCFALSE;
+    return runtime->output_fn(
+        runtime->output_user, text, color, is_utf8
+    );
+}
+
+void mk_runtime_reset_worker(MKRuntime *runtime)
+{
+    if (!runtime || !runtime->is_worker)
+        return;
+    if (runtime->owns_diagnostic)
+        mk_diagnostic_clear(&runtime->owned_diagnostic);
+    runtime->steps = 0;
+    runtime->call_depth = 0;
+    runtime->configure_start = 0;
+    runtime->timer_started = CCFALSE;
+    runtime->failed = CCFALSE;
+}
+
+const MKDiagnostic *mk_runtime_get_diagnostic(
+    const MKRuntime *runtime
+)
+{
+    return runtime ? runtime->diagnostic : NULL;
+}
+
 void mk_runtime_set_work_dir(MKRuntime *runtime, const char *work_dir)
 {
     if (runtime)
@@ -3646,7 +3891,9 @@ CCBOOL mk_runtime_get_global(
 {
     if (!runtime || !runtime->module_env || !name || !out)
         return CCFALSE;
-    MKEnvVar *slot = env_slot(runtime->module_env, name, name_len);
+    MKEnvVar *slot = env_slot(
+        runtime->module_env, name, name_len, NULL
+    );
     if (!slot)
         return CCFALSE;
     return mk_value_copy(out, &slot->value);
@@ -3678,11 +3925,52 @@ MKRuntime *mk_runtime_create(
     return runtime;
 }
 
+MKRuntime *mk_runtime_clone_worker(
+    const MKRuntime *source,
+    MKRuntimeOutputFn output_fn, void *output_user
+)
+{
+    if (!source)
+        return NULL;
+
+    MKRuntime *runtime =
+        ccalloc(NULL, sizeof(MKRuntime), MK_RT_COMMENT);
+    if (!runtime)
+        return NULL;
+    memset(runtime, 0, sizeof(*runtime));
+    runtime->semantic = source->semantic;
+    runtime->config = source->config;
+    runtime->builtins = source->builtins;
+    runtime->diagnostic = &runtime->owned_diagnostic;
+    mk_diagnostic_init(&runtime->owned_diagnostic);
+    runtime->owns_diagnostic = CCTRUE;
+    runtime->module_env = env_clone(source->module_env);
+    if (!runtime->module_env)
+        goto Failed;
+    runtime->module_resolver = source->module_resolver;
+    runtime->resolver_user = source->resolver_user;
+    runtime->pool = source->pool;
+    runtime->work_dir = source->work_dir;
+    runtime->policy = source->policy;
+    runtime->globals_initialized = CCTRUE;
+    runtime->configured = source->configured;
+    runtime->is_worker = CCTRUE;
+    runtime->output_fn = output_fn;
+    runtime->output_user = output_user;
+    return runtime;
+
+Failed:
+    mk_runtime_destroy(runtime);
+    return NULL;
+}
+
 void mk_runtime_destroy(MKRuntime *runtime)
 {
     if (!runtime)
         return;
     if (runtime->module_env)
         env_destroy(runtime->module_env);
+    if (runtime->owns_diagnostic)
+        mk_diagnostic_clear(&runtime->owned_diagnostic);
     ccalloc(runtime, 0, NULL);
 }

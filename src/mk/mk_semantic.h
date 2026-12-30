@@ -39,6 +39,9 @@ const MKFunctionInfo *mk_semantic_node_function(
 const MKBuiltinSpec *mk_semantic_node_builtin(
     const MKSemanticModule *module, MKASTNodeId node
 );
+const MKFunctionInfo *mk_semantic_node_pool_function(
+    const MKSemanticModule *module, MKASTNodeId node
+);
 CCBOOL mk_semantic_node_is_noreturn(
     const MKSemanticModule *module, MKASTNodeId node
 );

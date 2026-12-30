@@ -16,6 +16,7 @@
 #include "mk_builtin.h"
 #include "mk_depfile.h"
 #include "mk_executor.h"
+#include "mk_pool.h"
 #include "mk_runtime.h"
 #include "mk_safe.h"
 
@@ -218,6 +219,32 @@ static CCBOOL builtin_format(
     return CCTRUE;
 }
 
+static CCBOOL builtin_write_output(
+    MKBuiltinCall *call, const char *text,
+    const char *color, CCBOOL is_utf8
+)
+{
+    const char *safe = text ? text : "";
+    if (mk_runtime_has_output_sink(call->runtime))
+    {
+        return mk_runtime_append_output(
+            call->runtime, safe, color, is_utf8
+        );
+    }
+    if (is_utf8)
+    {
+        if (color)
+            ccmake_write_utf8_color(safe, color);
+        else
+            ccmake_write_utf8(safe);
+    }
+    else
+    {
+        color_print("%s", safe);
+    }
+    return CCTRUE;
+}
+
 static CCBOOL builtin_log(
     MKBuiltinCall *call, const char *prefix, CCBOOL noreturn
 )
@@ -230,18 +257,18 @@ static CCBOOL builtin_log(
         return CCFALSE;
     }
 
-    if (noreturn)
-    {
-        ccmake_write_utf8_color(text.data, "1");
-        mk_string_clear(&text);
-        return CCTRUE;
-    }
-
-    ccmake_write_utf8_color(
-        text.data, strcmp(prefix, "warn") == 0 ? "3" : "6"
+    const char *color = noreturn
+        ? "1"
+        : (strcmp(prefix, "warn") == 0 ? "3" : "6");
+    CCBOOL ok = builtin_write_output(
+        call, text.data, color, CCTRUE
     );
+    if (!ok)
+        ok = mk_builtin_error(call, "输出缓冲追加失败");
+    if (noreturn && mk_runtime_is_worker(call->runtime))
+        mk_runtime_mark_fatal(call->runtime);
     mk_string_clear(&text);
-    return CCTRUE;
+    return ok;
 }
 
 static CCBOOL builtin_print(MKBuiltinCall *call)
@@ -253,9 +280,13 @@ static CCBOOL builtin_print(MKBuiltinCall *call)
         mk_string_clear(&text);
         return CCFALSE;
     }
-    ccmake_write_utf8(text.data ? text.data : "");
+    CCBOOL ok = builtin_write_output(
+        call, text.data ? text.data : "", NULL, CCTRUE
+    );
+    if (!ok)
+        ok = mk_builtin_error(call, "输出缓冲追加失败");
     mk_string_clear(&text);
-    return CCTRUE;
+    return ok;
 }
 
 static CCBOOL builtin_echo(MKBuiltinCall *call)
@@ -267,10 +298,15 @@ static CCBOOL builtin_echo(MKBuiltinCall *call)
         mk_string_clear(&text);
         return CCFALSE;
     }
-    ccmake_write_utf8(text.data ? text.data : "");
-    ccmake_write_utf8("\n");
+    CCBOOL ok = builtin_write_output(
+        call, text.data ? text.data : "", NULL, CCTRUE
+    );
+    if (ok)
+        ok = builtin_write_output(call, "\n", NULL, CCTRUE);
+    if (!ok)
+        ok = mk_builtin_error(call, "输出缓冲追加失败");
     mk_string_clear(&text);
-    return CCTRUE;
+    return ok;
 }
 
 /* ============================================================================
@@ -899,15 +935,18 @@ static CCBOOL execute_action(MKBuiltinCall *call, MKAction *action)
 
     MKExecutorResult result;
     CCBOOL ok = mk_executor_run_actions(executor, action, 1, &result);
+    CCBOOL output_ok = CCTRUE;
     if (result.output.len > 0)
-    {
-        color_print("%s", result.output.data);
-    }
+        output_ok = builtin_write_output(
+            call, result.output.data, NULL, CCFALSE
+        );
     if (!ok || !result.success)
         ok = mk_builtin_error(
             call, "%s",
             result.message ? result.message : "动作执行失败"
         );
+    else if (!output_ok)
+        ok = mk_builtin_error(call, "动作输出缓冲追加失败");
     mk_executor_result_clear(&result);
     mk_executor_destroy(executor);
     action_clear_strings(action);
@@ -1403,6 +1442,9 @@ static const MKBuiltinArg two_string_args[] = {
 static const MKBuiltinArg format_args[] = {
     {"fmt", {MK_VALUE_STRING, MK_VALUE_VOID}, CCFALSE}
 };
+static const MKBuiltinArg pool_add_args[] = {
+    {"fn", {MK_VALUE_VOID, MK_VALUE_VOID}, CCFALSE}
+};
 
 static CCBOOL builtin_info(MKBuiltinCall *call)
 {
@@ -1419,11 +1461,62 @@ static CCBOOL builtin_error_log(MKBuiltinCall *call)
     return builtin_log(call, "error", CCTRUE);
 }
 
+static CCBOOL builtin_pool_add(MKBuiltinCall *call)
+{
+    if (mk_runtime_is_worker(call->runtime))
+        return mk_builtin_error(
+            call, "并发任务内不允许嵌套调用线程池"
+        );
+    if (!mk_runtime_get_pool(call->runtime))
+        return mk_builtin_error(call, "线程池未启用");
+    return mk_builtin_error(
+        call, "pool_add 必须由运行时绑定目标函数"
+    );
+}
+
+static CCBOOL builtin_pool_run(MKBuiltinCall *call)
+{
+    if (mk_runtime_is_worker(call->runtime))
+        return mk_builtin_error(
+            call, "并发任务内不允许嵌套调用线程池"
+        );
+    MKPool *pool = mk_runtime_get_pool(call->runtime);
+    if (!pool)
+        return mk_builtin_error(call, "线程池未启用");
+
+    MKValue result;
+    mk_value_init(&result);
+    if (!mk_pool_run(pool, &result))
+    {
+        mk_value_clear(&result);
+        return mk_builtin_error(call, "线程池执行失败");
+    }
+    CCBOOL ok = mk_value_copy(call->out, &result);
+    mk_value_clear(&result);
+    if (!ok)
+        return mk_builtin_error(call, "线程池结果复制失败");
+    return CCTRUE;
+}
+
+static CCBOOL builtin_pool_clear(MKBuiltinCall *call)
+{
+    if (mk_runtime_is_worker(call->runtime))
+        return mk_builtin_error(
+            call, "并发任务内不允许嵌套调用线程池"
+        );
+    MKPool *pool = mk_runtime_get_pool(call->runtime);
+    if (!pool)
+        return mk_builtin_error(call, "线程池未启用");
+    mk_pool_clear(pool);
+    return mk_value_set_void(call->out);
+}
+
 #define MK_RET_VOID_ {MK_VALUE_VOID, MK_VALUE_VOID}
 #define MK_RET_INT_ {MK_VALUE_INT, MK_VALUE_VOID}
 #define MK_RET_BOOL_ {MK_VALUE_BOOL, MK_VALUE_VOID}
 #define MK_RET_STRING_ {MK_VALUE_STRING, MK_VALUE_VOID}
 #define MK_RET_LIST_STRING_ {MK_VALUE_LIST, MK_VALUE_STRING}
+#define MK_RET_LIST_BOOL_ {MK_VALUE_LIST, MK_VALUE_BOOL}
 
 #define MK_BUILTIN_SPEC(name_, sig_, args_, min_, max_, ret_, flags_, fn_) \
     { \
@@ -1563,6 +1656,25 @@ static const MKBuiltinSpec standard_specs[] = {
         "error", "error(string, ...) -> void", format_args, 1, 0xFFFFFFFFu,
         MK_RET_VOID_,
         MK_BUILTIN_VARIADIC, builtin_error_log
+    ),
+    MK_BUILTIN_SPEC(
+        "pool_add", "pool_add(fn, args...) -> void",
+        pool_add_args, 1, 0xFFFFFFFFu,
+        MK_RET_VOID_,
+        MK_BUILTIN_VARIADIC | MK_BUILTIN_BUILD_ACTION,
+        builtin_pool_add
+    ),
+    MK_BUILTIN_SPEC(
+        "pool_run", "pool_run() -> list<bool>",
+        NULL, 0, 0,
+        MK_RET_LIST_BOOL_, MK_BUILTIN_BUILD_ACTION,
+        builtin_pool_run
+    ),
+    MK_BUILTIN_SPEC(
+        "pool_clear", "pool_clear() -> void",
+        NULL, 0, 0,
+        MK_RET_VOID_, MK_BUILTIN_BUILD_ACTION,
+        builtin_pool_clear
     )
 };
 

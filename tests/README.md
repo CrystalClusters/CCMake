@@ -25,6 +25,7 @@ tests/
   mk/test_mk_semantic.c MK Semantic 用例
   mk/test_mk_runtime.c  MK Configure 运行时用例
   mk/test_mk_program.c  MK 模块加载与 Program 用例
+  mk/test_mk_pool.c    MK 函数级线程池用例
   mk/test_mk_process.c  MK Process
   mk/test_mk_executor.c MK Executor
   mk/mk_parser_test_util.c/.h Parser 测试辅助
@@ -56,6 +57,7 @@ test.bat MKVALUE
 test.bat MKBUILTIN
 test.bat MKSEMANTIC
 test.bat MKRUNTIME
+test.bat MKPOOL
 test.bat MKPROC
 test.bat MKEXEC
 test.bat MKPROGRAM
@@ -79,6 +81,7 @@ bash test.sh MKVALUE
 bash test.sh MKBUILTIN
 bash test.sh MKSEMANTIC
 bash test.sh MKRUNTIME
+bash test.sh MKPOOL
 bash test.sh MKPROC
 bash test.sh MKEXEC
 bash test.sh MKPROGRAM
@@ -108,6 +111,7 @@ bash test.sh MKPROGRAM
 - MK Semantic：模块/函数/块作用域、类型、const、函数与内建调用、配置引用、控制流返回检查、5000 层显式语句/表达式栈；
 - MK Runtime：模块级变量、while、函数/递归、列表/字符串、配置、for/break/continue、索引/除零/error 运行时错误、`MKExecutionPolicy`（步数/递归/时间/find 深度）、5000 层显式语句/表达式/调用/尾递归、线性/分支递归程序栈、通用语句上下文 VM、5000 层非 return 深递归与循环内递归；
 - MK Program：根模块、跨模块函数、通配/别名导入、`@include`、循环导入、导入错误、Program 执行策略、环境变量策略、进程/捕获策略与非法环境变量回退；
+- MK Pool：空队列、布尔与非布尔结果、并发命令输出排空、并发缓存保存、模块全局变量只读隔离、嵌套调用拒绝、队列清空、跨模块导入、语义校验与顺序日志回放；
 - MK Process：常规输出、输出上限、128 KB `stderr` 输出、双流合并排空、捕获超限后的持续丢弃式读取、退出码以及 Windows 环境变量合并覆盖；
 - MK Executor：mkdir/copy/move/remove 动作、exec 动作、失败输出保留，以及缺失程序、非零退出、捕获超限的诊断上下文。
 

@@ -37,7 +37,8 @@ static const test_suite g_suites[] = {
     { "MKRUNTIME", "MK Configure 运行时", test_mk_runtime },
     { "MKPROC", "MK Process", test_mk_process },
     { "MKEXEC", "MK Executor", test_mk_executor },
-    { "MKPROGRAM", "MK 模块与 Configure 入口", test_mk_program }
+    { "MKPROGRAM", "MK 模块与 Configure 入口", test_mk_program },
+    { "MKPOOL", "MK 函数级线程池", test_mk_pool }
 };
 
 #define SUITE_COUNT ((CCUINT32)(sizeof(g_suites) / sizeof(g_suites[0])))
